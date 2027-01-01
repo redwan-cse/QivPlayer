@@ -233,6 +233,8 @@ class DeriveDevRamdiskTests(unittest.TestCase):
         forbidden_targets = [
             self.root / "stage" / "aosp16" / "android-ramdisk.cpio.gz",
             self.root / "stage" / "aosp16" / "nested" / "out.cpio.gz",
+            self.root / "stage" / "aosp16-7b8-stock" / "android-ramdisk.cpio.gz",
+            self.root / "QivRoot" / "out.cpio.gz",
             self.root / "QivPlayer" / "instances" / "inst1" / "out.cpio.gz",
         ]
         for target in forbidden_targets:
@@ -248,6 +250,27 @@ class DeriveDevRamdiskTests(unittest.TestCase):
                         expected_apk_sha256=apk_sha,
                     )
                 self.assertFalse(target.exists())
+
+    def test_rejects_uncompressed_ramdisk_over_cap(self) -> None:
+        apk = self.root / "magisk.apk"
+        apk_size, apk_sha = _make_synthetic_apk(apk, b"cap")
+        oversized = self.root / "oversized.cpio.gz"
+        oversized.write_bytes(_gzip_bytes(b"A" * 2048))
+        orig_cap = ddr.MAX_RAMDISK_UNCOMPRESSED_BYTES
+        try:
+            ddr.MAX_RAMDISK_UNCOMPRESSED_BYTES = 1024
+            with self.assertRaises(ddr.DerivationError) as ctx:
+                ddr.derive_developer_ramdisk(
+                    pristine_ramdisk=oversized,
+                    magisk_apk=apk,
+                    out_ramdisk=self.root / "out.cpio.gz",
+                    out_manifest=self.root / "out.json",
+                    expected_apk_size=apk_size,
+                    expected_apk_sha256=apk_sha,
+                )
+            self.assertIn("maximum uncompressed size", str(ctx.exception).lower())
+        finally:
+            ddr.MAX_RAMDISK_UNCOMPRESSED_BYTES = orig_cap
 
     def test_rejects_oversized_ramdisk_bound(self) -> None:
         with self.assertRaises(ddr.DerivationError):

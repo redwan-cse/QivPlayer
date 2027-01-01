@@ -1361,3 +1361,273 @@ TEST_CASE(
     CHECK(parsed->stage == RootOperationStage::Published);
     held_child_lock.release();
 }
+
+TEST_CASE(
+    "should_bootstrap_default_instance and is_adb_ready_for_root_activation guard recovery and ADB preflight",
+    "[root_controller][phase7b8]") {
+    using namespace qiv::app;
+
+    // Fresh empty root bootstraps "default".
+    CHECK(should_bootstrap_default_instance({
+        .target_id = "default",
+        .default_cfg_exists = false,
+        .default_userdata_exists = false,
+        .instances_empty = true,
+    }));
+    // Existing healthy "default" is allowed to pass through.
+    CHECK(should_bootstrap_default_instance({
+        .target_id = "default",
+        .default_cfg_exists = true,
+        .default_userdata_exists = true,
+    }));
+    // Non-default instances never bootstrap "default".
+    CHECK_FALSE(should_bootstrap_default_instance({
+        .target_id = "inst-2",
+        .instances_empty = true,
+    }));
+    // Offline Stock recovery and pending activation never recreate default/userdata.ext4.img.
+    CHECK_FALSE(should_bootstrap_default_instance({
+        .target_id = "default",
+        .default_cfg_exists = true,
+        .default_userdata_exists = false,
+        .force_stock_offline = true,
+    }));
+    CHECK_FALSE(should_bootstrap_default_instance({
+        .target_id = "default",
+        .default_cfg_exists = true,
+        .default_userdata_exists = false,
+        .activating_root_pending = true,
+    }));
+    // Existing .developer/<uuid>/ with missing default/userdata.ext4.img fails closed.
+    CHECK_FALSE(should_bootstrap_default_instance({
+        .target_id = "default",
+        .default_cfg_exists = true,
+        .default_userdata_exists = false,
+        .default_has_developer_dir = true,
+    }));
+
+    // Local ADB preflight guard avoids 120 s timeout when disabled or unbound.
+    CHECK(is_adb_ready_for_root_activation(true, 5555u));
+    CHECK_FALSE(is_adb_ready_for_root_activation(false, 5555u));
+    CHECK_FALSE(is_adb_ready_for_root_activation(true, 0u));
+    CHECK_FALSE(is_adb_ready_for_root_activation(false, 0u));
+
+    // End-to-end: missing default/userdata.ext4.img during offline recovery returns StockMissing without recreating.
+    TempDir tmp("qiv_default_recovery_no_recreate");
+    const auto stock_stage = tmp.path / "stage" / "aosp16";
+    const auto kernel_path = tmp.path / "bzImage";
+    const auto instances_dir = tmp.path / "instances";
+    write_bytes(kernel_path, make_pattern(1024u, 0x11u));
+    write_bytes(stock_stage / "system.erofs.img", make_pattern(1024u, 0x12u));
+    write_bytes(stock_stage / "vendor.erofs.img", make_pattern(1024u, 0x13u));
+    write_bytes(stock_stage / "android-ramdisk.cpio.gz", make_pattern(512u, 0x14u));
+    write_bytes(stock_stage / "userdata.ext4.img", make_pattern(4096u, 0x15u));
+
+    InstanceManager mgr(instances_dir);
+    auto def = mgr.ensure_default_instance(stock_stage / "userdata.ext4.img");
+    REQUIRE(def.has_value());
+    const auto def_ud = mgr.userdata_path("default");
+    std::error_code ec;
+    REQUIRE(std::filesystem::remove(def_ud, ec));
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directories(mgr.developer_instance_dir(def->instance_uuid), ec);
+    REQUIRE_FALSE(ec);
+    CHECK_FALSE(should_bootstrap_default_instance({
+        .target_id = "default",
+        .default_cfg_exists = true,
+        .default_userdata_exists = false,
+        .force_stock_offline = true,
+        .default_has_developer_dir = true,
+    }));
+    RootWorkspaceStore store(mgr.developer_root());
+    auto res = prepare_verified_managed_boot_artifacts(
+        store, mgr, "default", stock_stage, {}, kernel_path, nullptr, /*force_stock_offline=*/true);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == RootErrorCode::StockMissing);
+    CHECK_FALSE(std::filesystem::exists(def_ud));
+}
+
+TEST_CASE(
+    "RootActivationController handles cancel after commit, cancel during stop_session, and post-relock commit check",
+    "[root_controller][phase7b8]") {
+    using namespace qiv::app;
+
+    TempDir tmp("qiv_root_cancel_races");
+    const auto stock_stage = tmp.path / "stage" / "aosp16";
+    const auto dev_stage = resolve_developer_stage_dir(stock_stage);
+    const auto kernel_path = tmp.path / "bzImage";
+    const auto instances_dir = tmp.path / "instances";
+    const auto cache_dir = tmp.path / "cache";
+
+    const auto bz_bytes = make_pattern(2048u, 0x51u);
+    const auto stock_sys = make_pattern(4096u, 0x52u);
+    const auto stock_ven = make_pattern(4096u, 0x53u);
+    const auto stock_rd = make_pattern(1024u, 0x54u);
+    const auto stock_ud = make_pattern(8192u, 0x55u);
+    const auto dev_sys = make_pattern(4096u, 0x56u);
+    const auto dev_ven = make_pattern(4096u, 0x57u);
+    const auto dev_pristine_rd = make_pattern(1024u, 0x58u);
+    const auto dev_derived_rd = make_pattern(1536u, 0x59u);
+
+    write_bytes(kernel_path, bz_bytes);
+    write_bytes(stock_stage / "system.erofs.img", stock_sys);
+    write_bytes(stock_stage / "vendor.erofs.img", stock_ven);
+    write_bytes(stock_stage / "android-ramdisk.cpio.gz", stock_rd);
+    write_bytes(stock_stage / "userdata.ext4.img", stock_ud);
+    write_bytes(stock_stage / "userdata.clean.ext4.img", stock_ud);
+    write_bytes(dev_stage / "system.erofs.img", dev_sys);
+    write_bytes(dev_stage / "vendor.erofs.img", dev_ven);
+    write_bytes(dev_stage / "android-ramdisk.cpio.gz", dev_pristine_rd);
+
+    const auto apk = build_minimal_valid_magisk_apk();
+    const auto apk_path = cache_dir / "magisk.apk";
+    write_bytes(apk_path, apk.bytes);
+
+    InstanceManager mgr(instances_dir);
+    auto inst = mgr.create_instance("Cancel Race Test", stock_stage / "userdata.ext4.img");
+    REQUIRE(inst.has_value());
+    RootWorkspaceStore store(mgr.developer_root());
+
+    RootTupleEntry tuple{};
+    tuple.tuple_id = "cancel-race-tuple";
+    tuple.host_commit = "0c032d6";
+    tuple.abi = "x86_64";
+    tuple.kernel_sha256 = sha256_hex(bz_bytes);
+    tuple.system_sha256 = sha256_hex(dev_sys);
+    tuple.vendor_sha256 = sha256_hex(dev_ven);
+    tuple.pristine_ramdisk_sha256 = sha256_hex(dev_pristine_rd);
+    tuple.userdata_template_sha256 = sha256_hex(stock_ud);
+    tuple.derived_ramdisk_sha256 = sha256_hex(dev_derived_rd);
+    tuple.magisk_version = "31.1";
+    tuple.magisk_version_code = 31100u;
+    tuple.magisk_url = "https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk";
+    tuple.magisk_apk_sha256 = apk.apk_sha256;
+    tuple.magisk_signer_sha256 = apk.signer_sha256;
+    tuple.magisk_expected_bytes = static_cast<uint64_t>(apk.bytes.size());
+
+    // 1. Cancel arrives after child commits -> reports honest Developer-completed message (never "Stock unchanged").
+    {
+        RootActivationController ctrl;
+        RootActivationController::EnableRequest req{};
+        req.store = &store;
+        req.mgr = &mgr;
+        req.instance_id = inst->id;
+        req.stock_stage_dir = stock_stage;
+        req.dev_stage_dir = dev_stage;
+        req.kernel_path = kernel_path;
+        req.cache_dir = cache_dir;
+        req.tuple = tuple;
+        req.child_commits_candidate = true;
+        req.download_magisk = [apk_path](
+                                  const RootTupleEntry&,
+                                  const std::filesystem::path&,
+                                  const std::atomic<bool>&,
+                                  std::function<void(uint64_t, uint64_t)>)
+            -> std::expected<std::filesystem::path, std::string> {
+            return apk_path;
+        };
+        req.derive_ramdisk = [dev_derived_rd](
+                                 const std::filesystem::path&,
+                                 const std::filesystem::path&,
+                                 const std::filesystem::path& out_rd,
+                                 const RootTupleEntry&,
+                                 const std::atomic<bool>&)
+            -> std::expected<std::filesystem::path, std::string> {
+            if (!write_bytes_plain(out_rd, dev_derived_rd)) {
+                return std::unexpected("failed writing derived ramdisk");
+            }
+            return out_rd;
+        };
+        req.launch_pending = [&](const std::string& pending_boot_id,
+                                 const RootTupleEntry&,
+                                 const std::atomic<bool>&,
+                                 const std::function<void()>&)
+            -> std::expected<RootProbeObservation, std::string> {
+            auto child_lock = mgr.acquire_lock(inst->id);
+            if (!child_lock.has_value()) {
+                return std::unexpected("failed acquiring lock in child");
+            }
+            auto com = store.commit_candidate(
+                *child_lock, inst->instance_uuid, pending_boot_id, true, true);
+            if (!com.has_value()) {
+                return std::unexpected(com.error().message);
+            }
+            ctrl.request_cancel();
+            return std::unexpected("cancelled after commit");
+        };
+        REQUIRE(ctrl.start_enable(std::move(req)));
+        REQUIRE(wait_controller_idle(ctrl));
+        const auto st = ctrl.status();
+        CHECK(st.error_code == RootErrorCode::None);
+        CHECK_FALSE(st.retryable);
+        CHECK(st.detail ==
+              "Developer activation completed before cancellation took effect. Use Return to stock to switch back.");
+        const auto insp = store.inspect(inst->instance_uuid);
+        REQUIRE(insp.has_value());
+        CHECK(insp->selected_mode == RootMode::Developer);
+        CHECK(insp->committed_generation.has_value());
+    }
+
+    // 2. finalize_child_commit_under_lock returns success without recording writer exit when committed.
+    {
+        auto lk = mgr.acquire_lock(inst->id);
+        REQUIRE(lk.has_value());
+        const std::expected<RootProbeObservation, std::string> failed_probe =
+            std::unexpected("child exited right after commit");
+        const auto res = finalize_child_commit_under_lock(
+            store, *lk, inst->instance_uuid, "unused-boot-id", failed_probe, tuple.magisk_version);
+        CHECK(res.error_code == RootErrorCode::None);
+        CHECK_FALSE(res.retryable);
+        CHECK(res.detail == "Developer root access is active.");
+        const auto op_path = mgr.developer_instance_dir(inst->instance_uuid) / "operation.json";
+        CHECK_FALSE(std::filesystem::exists(op_path));
+        const auto insp = store.inspect(inst->instance_uuid);
+        REQUIRE(insp.has_value());
+        CHECK(insp->selected_mode == RootMode::Developer);
+        CHECK_FALSE(insp->pending_generation.has_value());
+        CHECK(insp->committed_generation.has_value());
+    }
+
+    // 3. start_return_to_stock cancelled during stop_session leaves Developer mode active.
+    {
+        RootActivationController ctrl;
+        RootActivationController::ReturnToStockRequest req{};
+        req.store = &store;
+        req.mgr = &mgr;
+        req.instance_id = inst->id;
+        req.stock_ramdisk_path = stock_stage / "android-ramdisk.cpio.gz";
+        req.stop_session = [&](uint32_t, const std::atomic<bool>&) {
+            ctrl.request_cancel();
+            return true;
+        };
+        REQUIRE(ctrl.start_return_to_stock(std::move(req)));
+        REQUIRE(wait_controller_idle(ctrl));
+        const auto st = ctrl.status();
+        CHECK(st.error_code == RootErrorCode::None);
+        CHECK_FALSE(st.retryable);
+        CHECK(st.detail == "Cancelled.");
+        const auto insp = store.inspect(inst->instance_uuid);
+        REQUIRE(insp.has_value());
+        CHECK(insp->selected_mode == RootMode::Developer);
+    }
+
+    // 4. start_remove_workspace cancelled during stop_session leaves .developer/<uuid>/ intact.
+    {
+        RootActivationController ctrl;
+        RootActivationController::RemoveWorkspaceRequest req{};
+        req.store = &store;
+        req.mgr = &mgr;
+        req.instance_id = inst->id;
+        req.stop_session = [&](uint32_t, const std::atomic<bool>&) {
+            ctrl.request_cancel();
+            return true;
+        };
+        REQUIRE(ctrl.start_remove_workspace(std::move(req)));
+        REQUIRE(wait_controller_idle(ctrl));
+        const auto st = ctrl.status();
+        CHECK(st.error_code == RootErrorCode::None);
+        CHECK_FALSE(st.retryable);
+        CHECK(st.detail == "Cancelled.");
+        CHECK(std::filesystem::is_directory(mgr.developer_instance_dir(inst->instance_uuid)));
+    }
+}

@@ -53,4 +53,23 @@ bool is_developer_root_allowed_for_launch(
            !in.has_explicit_android_dir_override;
 }
 
+bool should_bootstrap_default_instance(const DefaultBootstrapInputs& in) noexcept {
+    if (in.target_id != "default") {
+        return false;
+    }
+    if (in.force_stock_offline || in.activating_root_pending) {
+        return false;
+    }
+    if (in.default_cfg_exists && !in.default_userdata_exists && in.default_has_developer_dir) {
+        return false;
+    }
+    return in.default_cfg_exists || in.instances_empty;
+}
+
+bool is_adb_ready_for_root_activation(
+    bool adb_enabled,
+    uint16_t adb_port) noexcept {
+    return adb_enabled && adb_port != 0u;
+}
+
 } // namespace qiv::app

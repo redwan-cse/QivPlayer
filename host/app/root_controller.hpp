@@ -97,6 +97,17 @@ struct RootControllerStatus {
     std::string detail; // sanitized, never host paths or keys
 };
 
+// Re-checks workspace state while holding the exclusive InstanceLock after a
+// child_commits_candidate launch returns. Returns success without recording
+// writer exit if the child committed between pre-lock inspection and relock.
+[[nodiscard]] RootControllerStatus finalize_child_commit_under_lock(
+    RootWorkspaceStore& store,
+    const InstanceLock& lock,
+    std::string_view instance_uuid,
+    std::string_view boot_id,
+    const std::expected<RootProbeObservation, std::string>& probe_res,
+    std::string_view expected_magisk_version);
+
 class RootActivationController {
 public:
     using StopSessionCallback = std::function<bool(uint32_t timeout_ms, const std::atomic<bool>& cancel)>;

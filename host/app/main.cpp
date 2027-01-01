@@ -2048,9 +2048,36 @@ int main(int argc, char** argv) {
                         std::error_code def_ec;
                         const bool default_cfg_exists =
                             std::filesystem::is_regular_file(worker_mgr.config_path("default"), def_ec) && !def_ec;
-                        const bool should_ensure_default =
-                            (target_id == "default") &&
-                            (default_cfg_exists || worker_mgr.list_instances().empty());
+                        def_ec.clear();
+                        const bool default_userdata_exists =
+                            std::filesystem::is_regular_file(worker_mgr.userdata_path("default"), def_ec) && !def_ec;
+                        bool default_has_developer_dir = false;
+                        if (default_cfg_exists && !default_userdata_exists) {
+                            if (const auto def_cfg = worker_mgr.load_instance("default");
+                                def_cfg.has_value() && qiv::app::is_valid_instance_uuid(def_cfg->instance_uuid)) {
+                                const auto dev_dir = worker_mgr.developer_instance_dir(def_cfg->instance_uuid);
+                                const DWORD dev_attrs = GetFileAttributesW(dev_dir.c_str());
+                                if (dev_attrs != INVALID_FILE_ATTRIBUTES) {
+                                    default_has_developer_dir = true;
+                                } else {
+                                    const DWORD err = GetLastError();
+                                    default_has_developer_dir =
+                                        (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND);
+                                }
+                            } else {
+                                default_has_developer_dir = true;
+                            }
+                        }
+                        const bool should_ensure_default = qiv::app::should_bootstrap_default_instance(
+                            qiv::app::DefaultBootstrapInputs{
+                                .target_id = target_id,
+                                .default_cfg_exists = default_cfg_exists,
+                                .default_userdata_exists = default_userdata_exists,
+                                .instances_empty = worker_mgr.list_instances().empty(),
+                                .force_stock_offline = opts_copy.force_stock_offline,
+                                .activating_root_pending = !opts_copy.activate_root_pending_boot_id.empty(),
+                                .default_has_developer_dir = default_has_developer_dir,
+                            });
                         std::expected<qiv::app::InstanceConfig, std::string> cfg_res =
                             should_ensure_default
                                 ? worker_mgr.ensure_default_instance(
@@ -2147,6 +2174,11 @@ int main(int argc, char** argv) {
                             if (!dev_root_allowed) {
                                 return std::unexpected(
                                     "Pending developer activation cannot be launched with headless mode or raw CLI overrides.");
+                            }
+                            if (!qiv::app::is_adb_ready_for_root_activation(
+                                    launch_cfg.adb_enabled, launch_cfg.adb_port)) {
+                                return std::unexpected(
+                                    std::string(qiv::app::kEnableLocalAdbForRootGuidance));
                             }
                             if (!active_gms.empty()) {
                                 return std::unexpected(
@@ -4183,7 +4215,11 @@ int main(int argc, char** argv) {
                 root_ui_cache.last_retryable = rctrl.retryable;
                 root_ui_cache.last_status_detail = rctrl.detail;
                 refresh_root_ui(true);
-                const std::string target_id = resolve_root_target_id();
+                const std::string target_id =
+                    !root_ui_cache.active_op_instance_id.empty()
+                        ? root_ui_cache.active_op_instance_id
+                        : resolve_root_target_id();
+                root_ui_cache.active_op_instance_id.clear();
                 if (!target_id.empty()) {
                     (void)qiv::app::pulse_ipc_event(
                         qiv::app::ipc_manager_refresh_event_name(instances_root));
@@ -5667,6 +5703,16 @@ int main(int argc, char** argv) {
                     }
                     if (root_controller.status().in_progress) {
                         set_toast("Another root operation is already running.");
+                        break;
+                    }
+                    const auto target_cfg = instance_mgr.load_instance(target_id);
+                    if (!target_cfg.has_value()) {
+                        set_toast("Target instance could not be loaded.");
+                        break;
+                    }
+                    if (!qiv::app::is_adb_ready_for_root_activation(
+                            target_cfg->adb_enabled, target_cfg->adb_port)) {
+                        set_toast(std::string(qiv::app::kEnableLocalAdbForRootGuidance), 5.0);
                         break;
                     }
                     const std::string expected_uuid =

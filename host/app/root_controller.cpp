@@ -291,7 +291,9 @@ std::expected<std::string, std::string> sha256_overlapped_handle_hex(HANDLE hand
 std::expected<void, RootWorkspaceError> check_no_reparse_chain_under_root(
     const std::filesystem::path& root,
     const std::filesystem::path& target) {
-    const auto root_attrs = GetFileAttributesW(root.c_str());
+    const auto norm_root = root.lexically_normal();
+    const auto norm_target = target.lexically_normal();
+    const auto root_attrs = GetFileAttributesW(norm_root.c_str());
     if (root_attrs == INVALID_FILE_ATTRIBUTES) {
         return std::unexpected(make_ws_err(
             RootErrorCode::Incompatible, "developer root directory is missing or inaccessible"));
@@ -301,12 +303,12 @@ std::expected<void, RootWorkspaceError> check_no_reparse_chain_under_root(
         return std::unexpected(make_ws_err(
             RootErrorCode::Incompatible, "developer root directory rejected as reparse point"));
     }
-    const auto rel = target.lexically_relative(root);
+    const auto rel = norm_target.lexically_relative(norm_root);
     if (rel.empty() || rel.native().starts_with(L"..")) {
         return std::unexpected(make_ws_err(
             RootErrorCode::Incompatible, "developer boot path escaped developer root"));
     }
-    std::filesystem::path cur = root;
+    std::filesystem::path cur = norm_root;
     for (const auto& part : rel) {
         if (part.empty() || part == ".") {
             continue;
@@ -947,6 +949,45 @@ prepare_verified_managed_boot_artifacts(
     return out;
 }
 
+RootControllerStatus finalize_child_commit_under_lock(
+    RootWorkspaceStore& store,
+    const InstanceLock& lock,
+    std::string_view instance_uuid,
+    std::string_view boot_id,
+    const std::expected<RootProbeObservation, std::string>& probe_res,
+    std::string_view expected_magisk_version) {
+    RootControllerStatus out{};
+    (void)lock;
+    const auto locked_insp = store.inspect(instance_uuid);
+    if (locked_insp.has_value() &&
+        !locked_insp->pending_generation.has_value() &&
+        locked_insp->selected_mode == RootMode::Developer &&
+        locked_insp->committed_generation.has_value()) {
+        out.error_code = RootErrorCode::None;
+        out.retryable = false;
+        out.detail = "Developer root access is active.";
+        return out;
+    }
+    if (const auto ex = store.record_writer_exit(instance_uuid, boot_id);
+        !ex.has_value()) {
+        std::fprintf(stderr, "[QivRoot] Warning: failed recording writer exit (%d).\n",
+                     static_cast<int>(ex.error().code));
+    }
+    if (probe_res.has_value()) {
+        const auto decision = evaluate_probe_transition(true, *probe_res, expected_magisk_version);
+        if (decision.error_code != RootErrorCode::None) {
+            out.error_code = decision.error_code;
+            out.retryable = decision.retryable;
+            out.detail = sanitize_error_detail(decision.error_code, decision.retryable);
+            return out;
+        }
+    }
+    out.error_code = RootErrorCode::RuntimeUnavailable;
+    out.retryable = true;
+    out.detail = sanitize_error_detail(RootErrorCode::RuntimeUnavailable, true);
+    return out;
+}
+
 RootActivationController::~RootActivationController() noexcept {
     request_cancel();
     join();
@@ -1338,6 +1379,17 @@ bool RootActivationController::start_enable(EnableRequest req) {
                 finish_operation(rec.error().code, false, sanitize_error_detail(rec.error().code, false));
                 return;
             }
+            const auto post_cancel_insp = req.store->inspect(stock_cfg->instance_uuid);
+            if (post_cancel_insp.has_value() &&
+                post_cancel_insp->selected_mode == RootMode::Developer &&
+                post_cancel_insp->committed_generation.has_value()) {
+                finish_operation(
+                    RootErrorCode::None,
+                    false,
+                    "Developer activation completed before cancellation took effect. "
+                    "Use Return to stock to switch back.");
+                return;
+            }
             finish_operation(RootErrorCode::None, false, "Cancelled. Stock instance unchanged.");
             return;
         }
@@ -1359,25 +1411,14 @@ bool RootActivationController::start_enable(EnableRequest req) {
                     sanitize_error_detail(RootErrorCode::Timeout, true));
                 return;
             }
-            if (const auto ex = req.store->record_writer_exit(stock_cfg->instance_uuid, boot_id);
-                !ex.has_value()) {
-                std::fprintf(stderr, "[QivRoot] Warning: failed recording writer exit (%d).\n",
-                             static_cast<int>(ex.error().code));
-            }
-            if (probe_res.has_value()) {
-                const auto decision = evaluate_probe_transition(true, *probe_res, req.tuple.magisk_version);
-                if (decision.error_code != RootErrorCode::None) {
-                    finish_operation(
-                        decision.error_code,
-                        decision.retryable,
-                        sanitize_error_detail(decision.error_code, decision.retryable));
-                    return;
-                }
-            }
-            finish_operation(
-                RootErrorCode::RuntimeUnavailable,
-                true,
-                sanitize_error_detail(RootErrorCode::RuntimeUnavailable, true));
+            const auto locked_status = finalize_child_commit_under_lock(
+                *req.store,
+                *relock,
+                stock_cfg->instance_uuid,
+                boot_id,
+                probe_res,
+                req.tuple.magisk_version);
+            finish_operation(locked_status.error_code, locked_status.retryable, locked_status.detail);
             return;
         }
         if (!probe_res.has_value()) {
@@ -1464,6 +1505,10 @@ bool RootActivationController::start_return_to_stock(ReturnToStockRequest req) {
                 sanitize_error_detail(RootErrorCode::Timeout, true));
             return;
         }
+        if (cancel_.load(std::memory_order_acquire)) {
+            finish_operation(RootErrorCode::None, false, "Cancelled.");
+            return;
+        }
         auto stock_pair = req.store->select_stock_offline(
             *req.mgr, req.instance_id, req.stock_ramdisk_path);
         if (!stock_pair.has_value()) {
@@ -1535,6 +1580,10 @@ bool RootActivationController::start_remove_workspace(RemoveWorkspaceRequest req
                 RootErrorCode::Timeout,
                 true,
                 sanitize_error_detail(RootErrorCode::Timeout, true));
+            return;
+        }
+        if (cancel_.load(std::memory_order_acquire)) {
+            finish_operation(RootErrorCode::None, false, "Cancelled.");
             return;
         }
         auto rm_res = req.store->remove_developer_workspace(*req.mgr, req.instance_id);

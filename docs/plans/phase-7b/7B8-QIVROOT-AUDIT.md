@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
-# Phase 7B.8 — G0 Disposable Feasibility Audit (`Magisk v31.1` on Clean NVMe AOSP 16)
+# Phase 7B.8 — G0–G3 Qualification Audit (QivRoot 0.1.1 & Magisk v31.1)
 
 **Date:** 2027-01-01
 **Branch:** `feat/phase-7b8b-qivroot-qualification` (forked from `main` @ `3d4402c`)

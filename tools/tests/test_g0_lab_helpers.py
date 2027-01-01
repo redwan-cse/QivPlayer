@@ -231,6 +231,31 @@ class G0LabHelpersTests(unittest.TestCase):
             with self.assertRaises(g0.LabError):
                 g0.inspect_stock_userdata_offline(fake_img)
 
+    def test_inspect_stock_userdata_offline_distinguishes_absent_from_debugfs_error(self) -> None:
+        fake_img = self.root / "userdata.ext4.img"
+        fake_img.write_bytes(b"fake")
+        # Non-zero exit with explicit "File not found" succeeds cleanly.
+        with mock.patch.object(g0.subprocess, "run") as mock_run:
+            mock_run.side_effect = [
+                subprocess.CompletedProcess([], 0, stdout="clean", stderr=""),
+                subprocess.CompletedProcess([], 1, stdout="", stderr="/adb/magisk: File not found"),
+                subprocess.CompletedProcess([], 1, stdout="", stderr="File not found"),
+                subprocess.CompletedProcess([], 1, stdout="", stderr="File not found"),
+                subprocess.CompletedProcess([], 1, stdout="", stderr="File not found"),
+                subprocess.CompletedProcess([], 1, stdout="", stderr="File not found"),
+            ]
+            audit = g0.inspect_stock_userdata_offline(fake_img)
+            self.assertEqual(audit["e2fsck_exit_code"], 0)
+
+        # Non-zero exit without "File not found" must fail closed.
+        with mock.patch.object(g0.subprocess, "run") as mock_run:
+            mock_run.side_effect = [
+                subprocess.CompletedProcess([], 0, stdout="clean", stderr=""),
+                subprocess.CompletedProcess([], 1, stdout="", stderr="stat: Filesystem not open"),
+            ]
+            with self.assertRaises(g0.LabError):
+                g0.inspect_stock_userdata_offline(fake_img)
+
 
 if __name__ == "__main__":
     unittest.main()

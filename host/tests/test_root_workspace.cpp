@@ -1586,3 +1586,29 @@ TEST_CASE("RootWorkspaceStore switch_to_stock flips selected_mode to Stock and p
     CHECK(corrupt_sw.error().code == qiv::app::RootErrorCode::AmbiguousPair);
     CHECK(read_file_bytes(gen1_ud) == "DEV_PERSISTED_DATA");
 }
+
+TEST_CASE("RootWorkspaceStore clear_live_status_snapshot deletes regular file and refuses junction parent",
+          "[root_workspace][phase7b8]") {
+    WorkspaceFixture fx("qiv_root_clear_live_chain");
+    auto store = fx.make_store();
+
+    // 1. Valid snapshot is cleared cleanly.
+    const auto ws_dir = fx.mgr.developer_instance_dir(fx.cfg.instance_uuid);
+    const auto snap_path = ws_dir / "live_status.json";
+    write_file_bytes(snap_path, "{\"schema\":1}");
+    REQUIRE(std::filesystem::is_regular_file(snap_path));
+    store.clear_live_status_snapshot(fx.cfg.instance_uuid);
+    CHECK_FALSE(std::filesystem::exists(snap_path));
+
+    // 2. Junction parent under .developer/<uuid> refuses deletion so decoy target survives.
+    const auto decoy_dir = fx.tmp.path / "decoy_live_target";
+    const auto decoy_snap = decoy_dir / "live_status.json";
+    write_file_bytes(decoy_snap, "{\"schema\":1}");
+    std::error_code ec;
+    std::filesystem::remove_all(ws_dir, ec);
+    REQUIRE(create_dir_junction(ws_dir, decoy_dir));
+    fx.tmp.junctions.push_back(ws_dir);
+
+    store.clear_live_status_snapshot(fx.cfg.instance_uuid);
+    CHECK(std::filesystem::is_regular_file(decoy_snap));
+}

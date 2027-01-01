@@ -85,10 +85,15 @@ def check_safe_output_path(path: pathlib.Path, label: str) -> None:
     norm = _normalize_posix_path(path)
     if norm in ("", "/") or re.fullmatch(r"[a-z]:/?", norm):
         raise DerivationError(f"Refusing root {label} path")
-    if "/stage/aosp16" in norm:
-        tail = norm.split("/stage/aosp16", 1)[1]
-        if tail == "" or tail.startswith("/"):
-            raise DerivationError(f"Refusing protected stock stage {label} path")
+    for marker, reason in (
+        ("/stage/aosp16", "protected stock stage"),
+        ("/stage/aosp16-7b8-stock", "protected stock stage"),
+        ("/qivroot", "protected QivRoot repository"),
+    ):
+        if marker in norm:
+            tail = norm.split(marker, 1)[1]
+            if tail == "" or tail.startswith("/"):
+                raise DerivationError(f"Refusing {reason} {label} path")
     if "/instances/" in norm or norm.endswith("/instances"):
         raise DerivationError(f"Refusing live instances {label} path")
 
@@ -326,9 +331,12 @@ def _derive_once(
     work_dir: pathlib.Path,
 ) -> tuple[bytes, str | None, int]:
     try:
-        pristine_cpio = gzip.decompress(pristine_gz)
+        with gzip.GzipFile(fileobj=io.BytesIO(pristine_gz), mode="rb") as gz:
+            pristine_cpio = gz.read(MAX_RAMDISK_UNCOMPRESSED_BYTES + 1)
     except OSError as exc:
         raise DerivationError("Pristine ramdisk is not valid gzip") from exc
+    if len(pristine_cpio) > MAX_RAMDISK_UNCOMPRESSED_BYTES:
+        raise DerivationError("Pristine ramdisk exceeds maximum uncompressed size")
 
     raw_entries = parse_newc_cpio(pristine_cpio)
     _check_not_already_patched(raw_entries)

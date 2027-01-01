@@ -829,9 +829,15 @@ def inspect_stock_userdata_offline(userdata_img: pathlib.Path) -> dict[str, Any]
             timeout=20,
             check=False,
         )
+        combined = f"{dbg.stdout}\n{dbg.stderr}"
         # debugfs prints "Inode:" when the entry exists; "File not found" otherwise.
         if "Inode:" in dbg.stdout:
             present.append(f"{label}:{guest_path}")
+        elif dbg.returncode != 0 and "File not found" not in combined:
+            detail = (dbg.stderr or dbg.stdout).strip()[:240]
+            raise LabError(
+                f"Stock userdata debugfs failed for {guest_path} (rc={dbg.returncode}): {detail}"
+            )
     if present:
         raise LabError("Stock userdata contains unexpected developer/root paths: " + ", ".join(present))
     return {"e2fsck_exit_code": 0, "unexpected_paths": []}

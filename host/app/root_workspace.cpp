@@ -1842,7 +1842,8 @@ void RootWorkspaceStore::clear_live_status_snapshot(std::string_view instance_uu
     }
     std::lock_guard<std::mutex> guard(op_mu_);
     const auto path = ws_dir_for(developer_root_, instance_uuid) / "live_status.json";
-    if (!check_no_reparse_if_exists(path, false, true).has_value()) {
+    if (!check_developer_chain_no_reparse(developer_root_, path).has_value() ||
+        !check_no_reparse_if_exists(path, false, true).has_value()) {
         return;
     }
     std::error_code ec;
