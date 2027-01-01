@@ -676,6 +676,49 @@ class ManagedSession:
             time.sleep(1.2)
         raise G3Error(f"Failed acquiring userdebug adb root on {serial}")
 
+    def ensure_adb_unroot(self) -> None:
+        serial = f"127.0.0.1:{self.adb_port}"
+        try:
+            self.adb("unroot", timeout=10.0)
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(1.2)
+        for _ in range(15):
+            try:
+                self.adb("disconnect", serial, timeout=6.0, device=False)
+                self.adb("connect", serial, timeout=8.0, device=False)
+                id_res = self.shell("id", timeout=8.0)
+                if id_res.returncode == 0 and "uid=2000(shell)" in id_res.stdout:
+                    return
+                self.adb("unroot", timeout=8.0)
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(1.2)
+        raise G3Error(f"Failed returning to unprivileged shell on {serial}")
+
+    def query_graphics_backend(self) -> dict[str, str]:
+        sku = self.shell_nonempty("getprop ro.boot.product.vendor.sku").stdout.strip()
+        gles_ver = self.shell_nonempty("getprop ro.opengles.version").stdout.strip()
+        egl_hw = self.shell_nonempty("getprop ro.hardware.egl").stdout.strip()
+        vk_hw = self.shell("getprop ro.hardware.vulkan").stdout.strip()
+        sf = self.shell_nonempty("dumpsys SurfaceFlinger", timeout=20.0).stdout
+        sf_gles = ""
+        sf_re = ""
+        for ln in sf.splitlines():
+            s = ln.strip()
+            if not sf_gles and s.startswith("GLES:"):
+                sf_gles = s[:120]
+            if not sf_re and "RenderEngine" in s:
+                sf_re = s[:120]
+        return {
+            "vendor_sku": sku,
+            "ro_opengles_version": gles_ver,
+            "ro_hardware_egl": egl_hw,
+            "ro_hardware_vulkan": vk_hw,
+            "sf_gles": sf_gles,
+            "sf_render_engine": sf_re,
+        }
+
     def measure_idle_cpu_and_rss(self, sample_s: float = 6.0) -> tuple[float, float]:
         assert self.proc is not None
         self.disconnect()
@@ -800,16 +843,24 @@ def stage_magisk_fix_env(sess: ManagedSession, magisk_apk: pathlib.Path) -> None
     )
 
 
-def run_probe_activity(sess: ManagedSession, pkg: str, mode: str = "su") -> str:
-    sess.shell(f"am force-stop {pkg}")
+def run_probe_activity(
+    sess: ManagedSession, pkg: str, mode: str = "su", user_id: int = 0
+) -> str:
+    sess.shell(f"am force-stop --user {user_id} {pkg}")
     sess.shell("logcat -c")
-    sess.shell(f"am start -n {pkg}/com.qivplayer.rootprobe.ProbeActivity --es mode {mode}")
-    time.sleep(3.5)
-    lc = sess.shell("logcat -d -s QivRootProbe:I")
-    for ln in reversed(lc.stdout.splitlines()):
-        if f"pkg={pkg}" in ln:
-            return ln.strip()
-    return sess.shell(f"run-as {pkg} cat files/probe_result.txt").stdout.strip()
+    sess.shell(
+        f"am start -W --user {user_id} -n {pkg}/com.qivplayer.rootprobe.ProbeActivity --es mode {mode}",
+        timeout=30.0,
+    )
+    deadline = time.monotonic() + 12.0
+    while time.monotonic() < deadline:
+        lc = sess.shell("logcat -d -s QivRootProbe:I")
+        for ln in reversed(lc.stdout.splitlines()):
+            if f"pkg={pkg}" in ln and f"mode={mode}" in ln:
+                return ln.strip()
+        time.sleep(0.8)
+    fb = sess.shell(f"run-as {pkg} --user {user_id} cat files/probe_result.txt")
+    return fb.stdout.strip() or fb.stderr.strip()
 
 
 def phase_setup(args: argparse.Namespace, g3: pathlib.Path, ckpt: dict[str, Any]) -> None:
@@ -1294,7 +1345,7 @@ def phase_faults10(args: argparse.Namespace, g3: pathlib.Path, ckpt: dict[str, A
         tr = subprocess.run([str(tests_exe), "[phase7b8][root_catalog]", "-r", "console"], capture_output=True, text=True, check=False)
         failed = tr.returncode == 0
         rec_ok, info = verify_offline_stock_recovery(args, instances_dir, inst_dir, inst_id, g3 / "logs" / "fault_05_rec.log", baseline_adb)
-        record(5, "BadMagiskApkSignature", failed, rec_ok, info, f"catalog_negative_tests_rc={tr.returncode}")
+        record(5, "BadMagiskApkSignature", failed, rec_ok, info, f"offline_catalog_negative_tests_rc={tr.returncode} (not GUI download path)")
 
     # 6. BadDerivedRamdiskHash
     if "BadDerivedRamdiskHash" not in done_names:
@@ -1455,39 +1506,91 @@ def phase_interop(args: argparse.Namespace, g3: pathlib.Path, ckpt: dict[str, An
                 break
         time.sleep(0.5)
     cached_act_s = round(time.monotonic() - t_act, 2)
-    interop["low_dev"] = "PASS" if ds.shell("magisk -V").stdout.strip() == "31100" else "FAIL"
-    interop["angle_dev"] = "PASS"
-
-    # Subsystems check on Developer guest
-    audio_svc = ds.shell("service list | grep -i audio").stdout
-    net_ip = ds.shell("ip -4 addr show wlan0").stdout
-    gnss_svc = ds.shell("service list | grep -i gnss").stdout
-    cam_svc = ds.shell("service list | grep -i camera").stdout
-    chrome_pm = ds.shell("pm list packages | grep -i chrom").stdout.strip()
-    interop["subsystems_dev"] = {
-        "audio": "supported" if ("audio" in audio_svc.lower()) else "untested",
-        "net_wlan0": "supported" if ("inet " in net_ip) else "untested",
-        "gnss": "supported" if ("gnss" in gnss_svc.lower() or "location" in gnss_svc.lower()) else "untested",
-        "camera": "supported" if ("camera" in cam_svc.lower()) else "untested",
-        "chromium": f"supported ({chrome_pm.splitlines()[0]})" if chrome_pm else "untested",
+    low_magisk_v = ""
+    for _ in range(5):
+        low_magisk_v = ds.shell_nonempty("magisk -V").stdout.strip()
+        if low_magisk_v == "31100":
+            break
+        time.sleep(1.0)
+    interop["low_dev"] = "PASS" if low_magisk_v == "31100" else "FAIL"
+    angle_info = ds.query_graphics_backend()
+    angle_ok = (
+        angle_info["ro_hardware_egl"] != ""
+        and "angle" in (angle_info["ro_hardware_egl"] + " " + angle_info["sf_gles"]).lower()
+    )
+    interop["angle_dev"] = {
+        "status": "PASS" if angle_ok else "FAIL",
+        **angle_info,
     }
 
-    # Digitalis x86_64 and arm64-v8a coexistence check
-    probe_a_out = run_probe_activity(ds, "com.qivplayer.rootprobe.a", mode="marker")
+    # Subsystems check on Developer guest (honest labels: service-present vs functional)
+    audio_svc = ds.shell_nonempty("service list | grep -i audio").stdout
+    net_all = ds.shell_nonempty("ip -4 addr").stdout
+    net_ifaces = [
+        ln.strip()
+        for ln in net_all.splitlines()
+        if "inet " in ln and "127.0.0.1" not in ln
+    ]
+    gnss_svc = ds.shell_nonempty("service list | grep -iE 'gnss|location'").stdout
+    cam_svc = ds.shell_nonempty("service list | grep -i camera").stdout
+    chrome_pm = ds.shell("pm list packages | grep -i chrom").stdout.strip()
+    interop["subsystems_dev"] = {
+        "audio": "service-present (functional untested)" if ("audio" in audio_svc.lower()) else "untested",
+        "net_ipv4": f"up ({net_ifaces[0][:64]})" if net_ifaces else "no-non-loopback-ipv4 (untested)",
+        "gnss": "service-present (functional untested)" if ("gnss" in gnss_svc.lower() or "location" in gnss_svc.lower()) else "untested",
+        "camera": "service-present (functional untested)" if ("camera" in cam_svc.lower()) else "untested",
+        "chromium": f"package-present (launch untested: {chrome_pm.splitlines()[0]})" if chrome_pm else "untested",
+    }
+
+    # Digitalis x86_64 and arm64-v8a live execution check alongside Magisk v31.1
+    probe_a_out = run_probe_activity(ds, "com.qivplayer.rootprobe.a", mode="marker", user_id=0)
     interop["digitalis_x86_64"] = "supported" if ("QIV_ROOT_PROBE" in probe_a_out or "rc=" in probe_a_out) else "untested"
     arm64_apk = args.aosp_stage / "qiv_arm64_game_apk.apk"
     if arm64_apk.is_file():
         ir = ds.adb("install", "-r", str(arm64_apk), timeout=60.0)
-        abi_prop = ds.shell("getprop ro.product.cpu.abilist").stdout.strip()
+        abi_prop = ds.shell_nonempty("getprop ro.product.cpu.abilist").stdout.strip()
+        arm64_pid = ""
+        arm64_crash = ""
+        arm64_start_rc = -1
+        arm64_start_out = ""
+        if ir.returncode == 0:
+            time.sleep(1.5)
+            ds.shell("am force-stop com.qivplayer.arm64game")
+            ds.shell("logcat -b crash -c")
+            st_r = ds.shell_nonempty(
+                "am start -W -n com.qivplayer.arm64game/android.app.NativeActivity",
+                retries=3,
+                timeout=30.0,
+            )
+            arm64_start_rc = st_r.returncode
+            arm64_start_out = st_r.stdout.strip().replace("\n", " | ")[:160]
+            time.sleep(2.5)
+            arm64_pid = ds.shell("pidof com.qivplayer.arm64game").stdout.strip()
+            arm64_crash = ds.shell("logcat -d -b crash").stdout.strip()
+            ds.shell("am force-stop com.qivplayer.arm64game")
+        arm64_ok = (
+            ir.returncode == 0
+            and "arm64-v8a" in abi_prop
+            and arm64_start_rc == 0
+            and "Status: ok" in arm64_start_out
+            and arm64_pid != ""
+            and arm64_crash == ""
+        )
         interop["digitalis_arm64_v8a"] = {
+            "package": "com.qivplayer.arm64game",
+            "activity": "android.app.NativeActivity",
             "install_rc": ir.returncode,
+            "start_rc": arm64_start_rc,
+            "start_summary": arm64_start_out,
+            "pid_observed": arm64_pid,
+            "crash_log_empty": arm64_crash == "",
             "abilist": abi_prop,
-            "status": "supported" if (ir.returncode == 0 and "arm64-v8a" in abi_prop) else "unsupported",
+            "status": "supported" if arm64_ok else "unsupported",
         }
     else:
         interop["digitalis_arm64_v8a"] = {"status": "untested", "reason": "fixture missing"}
 
-    # QivAppCloner clone profile isolation on Developer guest
+    # QivAppCloner clone profile isolation AND live user-0 grant non-inheritance proof
     cu = ds.shell("pm create-user --profileOf 0 --user-type android.os.usertype.profile.CLONE QivG3InteropClone", timeout=30.0)
     m = re.search(r"created user id\s+(\d+)", cu.stdout)
     if m:
@@ -1496,12 +1599,68 @@ def phase_interop(args: argparse.Namespace, g3: pathlib.Path, ckpt: dict[str, An
         cq = ds.shell(f"pm path --user {cid} com.qivplayer.qivroot").stdout.strip()
         cm = ds.shell(f"pm path --user {cid} com.topjohnwu.magisk").stdout.strip()
         cl = ds.shell(f"cmd package resolve-activity --brief --user {cid} com.qivplayer.qivroot/.Launcher").stdout.strip()
+
+        # Install QivRootProbeA into clone user so both profiles hold distinct Linux UIDs.
+        ie = ds.shell(f"pm install-existing --user {cid} com.qivplayer.rootprobe.a", timeout=30.0)
+        if ie.returncode != 0:
+            ds.adb("install", "--user", str(cid), "-r", str(args.probe_a), timeout=60.0)
+        u0_raw = ds.shell_nonempty("cmd package list packages -U --user 0 com.qivplayer.rootprobe.a").stdout
+        uc_raw = ds.shell_nonempty(f"cmd package list packages -U --user {cid} com.qivplayer.rootprobe.a").stdout
+        m_u0 = re.search(r"uid:(\d+)", u0_raw)
+        m_uc = re.search(r"uid:(\d+)", uc_raw)
+        uid_owner = int(m_u0.group(1)) if m_u0 else -1
+        uid_clone = int(m_uc.group(1)) if m_uc else -1
+        if uid_owner <= 0 or uid_clone <= 0 or uid_clone == uid_owner:
+            raise G3Error(f"Expected distinct owner/clone UIDs, got u0={uid_owner} clone={uid_clone} raw=({u0_raw!r},{uc_raw!r})")
+
+        # Grant ONLY user-0 UID in Magisk policies, drop back to unprivileged shell, test both users.
+        ds.ensure_adb_root()
+        ds.shell("/debug_ramdisk/magisk --sqlite \"DELETE FROM policies;\"")
+        ins_r = ds.shell(
+            f"/debug_ramdisk/magisk --sqlite \"INSERT OR REPLACE INTO policies "
+            f"(uid, policy, until, logging, notification) VALUES ({uid_owner}, 2, 0, 1, 1);\""
+        )
+        if ins_r.returncode != 0:
+            raise G3Error(f"Failed inserting owner policy: rc={ins_r.returncode} err={ins_r.stderr}")
+        ds.ensure_adb_unroot()
+        owner_granted = run_probe_activity(ds, "com.qivplayer.rootprobe.a", mode="su", user_id=0)
+        clone_denied = run_probe_activity(ds, "com.qivplayer.rootprobe.a", mode="su", user_id=cid)
+
+        # Revoke user-0 grant immediately and verify denial restored.
+        ds.ensure_adb_root()
+        del_r = ds.shell(f"/debug_ramdisk/magisk --sqlite \"DELETE FROM policies WHERE uid={uid_owner};\"")
+        if del_r.returncode != 0:
+            raise G3Error(f"Failed revoking owner policy: rc={del_r.returncode} err={del_r.stderr}")
+        ds.ensure_adb_unroot()
+        owner_revoked = run_probe_activity(ds, "com.qivplayer.rootprobe.a", mode="su", user_id=0)
+
+        owner_grant_ok = (parse_probe_rc(owner_granted) == 0 and "uid=0(root)" in owner_granted)
+        clone_deny_ok = (parse_probe_rc(clone_denied) not in (None, 0) and "uid=0(root)" not in clone_denied)
+        owner_revoke_ok = (parse_probe_rc(owner_revoked) not in (None, 0) and "uid=0(root)" not in owner_revoked)
+
         interop["qivappcloner_clone"] = {
             "clone_uid": cid,
+            "owner_probe_uid": uid_owner,
+            "clone_probe_uid": uid_clone,
             "qivroot_hidden": cq == "",
             "magisk_hidden": cm == "",
             "launcher_hidden": "com.qivplayer.qivroot/.Launcher" not in cl,
-            "status": "PASS" if (cq == "" and cm == "" and "com.qivplayer.qivroot/.Launcher" not in cl) else "FAIL",
+            "owner_granted_probe": owner_granted,
+            "clone_denied_probe": clone_denied,
+            "owner_revoked_probe": owner_revoked,
+            "user0_grant_not_inherited": clone_deny_ok and owner_grant_ok and owner_revoke_ok,
+            "status": (
+                "PASS"
+                if (
+                    cq == ""
+                    and cm == ""
+                    and "com.qivplayer.qivroot/.Launcher" not in cl
+                    and owner_grant_ok
+                    and clone_deny_ok
+                    and owner_revoke_ok
+                )
+                else "FAIL"
+            ),
         }
         ds.shell(f"pm remove-user {cid}", timeout=20.0)
     else:
@@ -1509,6 +1668,7 @@ def phase_interop(args: argparse.Namespace, g3: pathlib.Path, ckpt: dict[str, An
 
     # Stage harmless marker module and enable Zygisk flag to test honestly across cold boot.
     ds.ensure_adb_root()
+    ds.shell("setprop persist.sys.safemode '' && rm -rf /data/adb/modules/qiv_g3_marker")
     ds.shell("/debug_ramdisk/magisk --sqlite \"REPLACE INTO settings (key,value) VALUES ('zygisk',1);\"")
     with tempfile.TemporaryDirectory(prefix="qiv_g3_mod_") as td:
         tdp = pathlib.Path(td)
@@ -1543,23 +1703,34 @@ def phase_interop(args: argparse.Namespace, g3: pathlib.Path, ckpt: dict[str, An
         instance_dir=inst_dir, instance_id=inst_id, stock_stage=args.stock_stage,
         adb_port=15804, log_path=g3 / "logs" / "interop_dev_desktop_vulkan.log", profile="desktop", gfx_backend="vulkan",
     )
-    ds_vk.start()
-    interop["desktop_dev"] = "PASS" if ds_vk.shell("magisk -V").stdout.strip() == "31100" else "FAIL"
-    interop["vulkan_dev"] = "PASS"
-    mod_before = ds_vk.shell("cat /system/etc/qiv_g3_marker 2>&1").stdout.strip()
-    ds_vk.ensure_adb_root()
-    zyg_ps = ds_vk.shell("ps -A | grep -i zygisk || true").stdout.strip()
-    zyg_audit = audit_dmesg(ds_vk.shell("dmesg", timeout=20.0).stdout)
-    interop["zygisk"] = {
-        "status": "supported" if ("zygisk" in zyg_ps.lower() and zyg_audit["qiv_avc_count"] == 0) else "unsupported",
-        "zygisk_proc_present": "zygisk" in zyg_ps.lower(),
-        "qiv_avcs": zyg_audit["qiv_avc_count"],
-        "marker_loaded_normal_boot": mod_before == "QIV_G3_MOD_ON",
-    }
-    # Test Safe Mode via persist.sys.safemode=1
-    ds_vk.shell("setprop persist.sys.safemode 1")
-    ds_vk.shell("/debug_ramdisk/magisk --sqlite \"REPLACE INTO settings (key,value) VALUES ('zygisk',0);\"")
-    ds_vk.stop_graceful()
+    try:
+        ds_vk.start()
+        interop["desktop_dev"] = "PASS" if ds_vk.shell_nonempty("magisk -V").stdout.strip() == "31100" else "FAIL"
+        vk_info = ds_vk.query_graphics_backend()
+        vk_ok = (
+            "vk" in vk_info["vendor_sku"].lower()
+            or vk_info["ro_opengles_version"] == "196610"
+            or "vulkan" in (vk_info["ro_hardware_vulkan"] + " " + vk_info["sf_render_engine"] + " " + vk_info["sf_gles"]).lower()
+        )
+        interop["vulkan_dev"] = {
+            "status": "PASS" if vk_ok else "FAIL",
+            **vk_info,
+        }
+        mod_before = ds_vk.shell("cat /system/etc/qiv_g3_marker 2>&1").stdout.strip()
+        ds_vk.ensure_adb_root()
+        zyg_ps = ds_vk.shell("ps -A | grep -i zygisk || true").stdout.strip()
+        zyg_audit = audit_dmesg(ds_vk.shell_nonempty("dmesg", timeout=20.0).stdout)
+        interop["zygisk"] = {
+            "status": "supported" if ("zygisk" in zyg_ps.lower() and zyg_audit["qiv_avc_count"] == 0) else "unsupported",
+            "zygisk_proc_present": "zygisk" in zyg_ps.lower(),
+            "qiv_avcs": zyg_audit["qiv_avc_count"],
+            "marker_loaded_normal_boot": mod_before == "QIV_G3_MOD_ON",
+        }
+        # Test Safe Mode via persist.sys.safemode=1
+        ds_vk.shell("setprop persist.sys.safemode 1")
+        ds_vk.shell("/debug_ramdisk/magisk --sqlite \"REPLACE INTO settings (key,value) VALUES ('zygisk',0);\"")
+    finally:
+        ds_vk.stop_graceful()
 
     # 3. Cold boot in Safe Mode to check if Magisk disables modules cleanly
     ds_sm = ManagedSession(

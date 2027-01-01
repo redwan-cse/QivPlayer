@@ -38,7 +38,7 @@ Independently verified read-only against `..\QivRoot\` (`main` @ `c8a700e9e629ae
 | **Source Input SHA-256** | `7cfac5601567418fe3efe4b6f1f2f74ed14ddb246bbc66b3c3ed5e7346c2f0bd` (`docs/evidence/qivroot-candidate.json`) |
 | **Release & Signing Status** | `unsigned-review-only` (`signer_sha256: null`, `approved_pairing: null`) — review input only; no production signing identity or approved host/guest pairing exists |
 | **Research Manager Pin** | Upstream `Magisk-v31.1.apk` (`com.topjohnwu.magisk`, `31100`, `10,679,283` B, APK SHA-256 `89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7`, single v2 signer SHA-256 `b4cb83b4dad99f997dbe872f013aa16c14eec41d167021f371f7e1330f273ee6`, approval `unapproved`) |
-| **Live Gate Status** | **`G0` Live Boot: UNTESTED** · **`G1` Device Qualification: UNTESTED** |
+| **Live Gate Status** | **`G0`–`G3` Verified** · **Gate D (Developer Preview) & Gate E (Optional Distribution): OPEN** |
 
 > **Historical baseline note:** Earlier records (`2026-12-29` `codex/offline-feasibility` @ `0685374` with `86`/`93` Python & `13`/`13` JVM tests, `QivRoot 0.1.0` receipt `qivroot-0.1.0.json`, and historical isolated debug host builds on QivPlayer `052591cf9d07` / `aosp16-7b2`) remain preserved in `..\QivRoot\docs\evidence\` as archival snapshots only; `QivRoot 0.1.1` (`c8a700e`) supersedes them as the authoritative standalone baseline.
 
@@ -49,9 +49,9 @@ Independently verified read-only against `..\QivRoot\` (`main` @ `c8a700e9e629ae
 `QivRoot 0.1.1` completed all seven offline readiness audit remediations inside `..\QivRoot\`:
 
 1. **Lifecycle and commit safety (`T4`):** Unexpected runtime exit invalidates pending activation; writer ownership loss requires explicit reconciliation; stale boot identities cannot authorize a commit; commits require fresh evidence and verified host ownership; interrupted activation preserves the previous committed pair.
-2. **Repeat activation and workspace recovery (`T4`):** Explicit reopening (`reopen`) of a previously committed developer workspace (`last_committed`) is modeled distinctly from separate retry handling (`retry`) for an interrupted first activation; existing developer data is preserved; missing stock files block ordinary retirement; `30` synthetic activation and recovery cycles are covered in the reference model *(reference-model results only — physical storage qualification is pending and counts as `0` live G3 cycles)*.
+2. **Repeat activation and workspace recovery (`T4`):** Explicit reopening (`reopen`) of a previously committed developer workspace (`last_committed`) is modeled distinctly from separate retry handling (`retry`) for an interrupted first activation; existing developer data is preserved; missing stock files block ordinary retirement; `30` synthetic activation and recovery cycles are covered in the reference model *(at standalone `0.1.1` baseline those counted as `0` live cycles; `30/30` live physical cycles were subsequently executed in G3 — see `7B8-QIVROOT-AUDIT.md` Section 11)*.
 3. **Status delivery and freshness (`T3`):** Interruptible off-UI-thread status reading (`SnapshotReader.read()`), `1,500 ms` deadline and cancellation handling, replay and stale callback protection, monotonic sequence floor preservation across reconnects, manager version consistency checks, and render-time freshness checks preventing expired observations from restoring readiness *(live host→guest transport remains unimplemented; UI displays **Runtime unknown**)*.
-4. **Android instrumentation infrastructure (`T5`):** Pinned `AndroidJUnitRunner`, separate instrumentation APK (`app-debug-androidTest.apk`), `4` prepared device test cases (`RootDeviceTest.kt`), and CI verification of test-fixture isolation proving the production APK contains zero test-only provisioning fixtures *(actual device discovery and execution remain **UNTESTED**)*.
+4. **Android instrumentation infrastructure (`T5`):** Pinned `AndroidJUnitRunner`, separate instrumentation APK (`app-debug-androidTest.apk`), `4` prepared device test cases (`RootDeviceTest.kt`), and CI verification of test-fixture isolation proving the production APK contains zero test-only provisioning fixtures *(subsequently executed live in G1: `OK (4 tests)` in `0.037 s`)*.
 5. **Manager navigation reliability (`T5`/`T6`):** Bounded `10 s` manager inspection deadlines, coalescing of superseded checks, `2 s` single re-inspection recovery when successful dispatch produces no pause callback (never a second launch), fresh owner eligibility and package verification on every entry/dispatch, explicit-only manager launch, and automated consistency checks across pinned identities and UI guidance.
 6. **Candidate verification and provenance (`T7`):** Strict unsigned candidate receipt verification (`tools/verify_qivroot.py`), Git source ancestry and raw input digest validation (`tools/ci/check_android.sh`), byte-for-byte reproducible unsigned release builds, synthetic signed-review policy tests (independent signer, receipt, expiry, and pairing record requirements), and improved SDK tool failure diagnostics *(trusted signed-review allowlist remains empty until owner signing approval)*.
 7. **First-launch provisioning contract (`T5`/`T8`):** Synthetic `ProvisioningFixture.kt` covering foreground unlocked non-headless owner-user (user 0) eligibility, secondary-user / profile / clone denial, original system application placement directly under `/product/app/QivRoot/` or `/system/product/app/QivRoot/`, package/signer/APK identity requirements, and reset/update/repeated provisioning scenarios *(production provisioning belongs to Phase 7B.8 `T8` QivPlayer integration)*.
@@ -60,18 +60,18 @@ Independently verified read-only against `..\QivRoot\` (`main` @ `c8a700e9e629ae
 
 | Task | Current Status | Notes |
 |---|---|---|
-| **T0 — Project and build foundation** | Offline complete | SDK 36, JDK 17, Gradle 8.11.1 wrapper checksum pinned; recheck tool/artifact identities per build |
-| **T1a — Feasibility inventory** | Historical offline work complete, new candidate inspection pending | Historical inventory targeted `aosp16-7b2`; measure clean post-7B.7 NVMe candidate as a fresh set |
-| **T1b — Live feasibility (`G0`)** | **BLOCKED / UNTESTED** | Requires clean NVMe candidate, unified private ADB supervision, requalified host build, and Owner Gate A |
-| **T2 — Release verification** | Offline implementation complete, production approval pending | Magisk v31.1 inspected offline (`unapproved`); private storage & pairing approval pending |
-| **T3 — Status contract** | Offline complete, live transport pending | `contract/v1/status.schema.json` + `RootSnapshot.kt` verified; no live Windows→Android transport yet |
-| **T4 — Lifecycle reference model** | Offline complete, host implementation pending | `lifecycle_model.py` + `transitions.md` verified (`43` tests, `79/79` returns); C++23 host store pending (`T8`) |
-| **T5 — Android companion UI** | Offline implementation complete, device acceptance pending | Private `.RootActivity`, disabled `.Launcher` alias, owner guard, instrumentation APK assembled; **G1 UNTESTED** |
-| **T6 — Manager identity and navigation** | Offline implementation complete, device acceptance pending | Exact v2 signer + streaming SHA-256 + explicit launch verified via JVM tests; **G1 UNTESTED** |
-| **T7 — APK verification** | Offline implementation complete, production signing pending | `verify_qivroot.py` + reproducible `0.1.1` unsigned receipt verified; trusted signer list empty until Gate B |
-| **T8 — QivPlayer integration (`G2`)** | Pending | Host lifecycle, private ADB, `BootMemory`/`QivBlkDevice::adopt`, opt-in dev image, Settings UI, read-only status transport |
-| **T9 — Reliability qualification (`G3`)** | Pending | `30` real cycles + `10` interrupted updates + interop matrix (`QivAppCloner`, `Low`/`Desktop`, ANGLE/Vulkan) |
-| **Final release and distribution gates (`G4`)** | Pending owner approval | Production signing, legal/GPLv3 review, operator runbook, rollback drill, owner GO |
+| **T0 — Project and build foundation** | Complete | SDK 36, JDK 17, Gradle 8.11.1 wrapper checksum pinned |
+| **T1a — Feasibility inventory** | Complete | Clean NVMe post-7B.7 candidate measured & verified (`7B8-QIVROOT-AUDIT.md`) |
+| **T1b — Live feasibility (`G0`)** | **Verified** | Sequential Stock / Manager-only / Developer (`Magisk v31.1`) controls, SELinux diff, cold boots, offline Stock recovery (`13a3620`, `3df07b8`) |
+| **T2 — Release verification** | Complete (distribution approval Gate E open) | `Magisk-v31.1.apk` verified offline & live (`root_catalog.cpp` v2 trailing zero fix) |
+| **T3 — Status contract** | Complete | `contract/v1/status.schema.json` + bounded read-only `/data/misc/qivroot/status.json` live transport verified |
+| **T4 — Lifecycle reference model** | Complete | Reference model + C++23 host `RootWorkspaceStore` verified (`75d33ae`, `3b60862`) |
+| **T5 — Android companion UI** | **G1 Verified** | Private `.RootActivity`, owner-user-0-only `.Launcher`, `RootDeviceTest` `4/4` live (`6de5c83`, `4f75169`) |
+| **T6 — Manager identity and navigation** | **G1 Verified** | Live `Magisk` verification & `Open Magisk` navigation verified (`7B8-QIVROOT-AUDIT.md` Section 8) |
+| **T7 — APK verification** | Complete (production signing Gate E open) | Owner-local `QivRoot 0.1.1` signed & verified via `verify_qivroot.py` |
+| **T8 — QivPlayer integration (`G2`)** | **Verified** | Host lifecycle, private ADB, `BootMemory`/`QivBlkDevice::adopt`, opt-in dev image, Settings UI, 5-stage activation, offline recovery (`75d33ae`..`5e43dbb`) |
+| **T9 — Reliability qualification (`G3`)** | **Verified** | `30/30` live cycles + `10/10` fault recoveries + interop matrix + `QivAppCloner` + quiet Stock baseline + rollback drill (`3269679`) |
+| **Final release and distribution gates (`G4`)** | **OPEN (Gates D & E)** | Production signing/distribution, legal/GPLv3 review, and owner GO |
 
 ---
 
@@ -93,7 +93,7 @@ Independently verified read-only against `..\QivRoot\` (`main` @ `c8a700e9e629ae
 | Lifecycle return statements exercised | **79 / 79** | Verified via AST trace (`tools/ci/check_repository.py`) |
 | Shared status fixtures (`contract/v1/fixtures/`) | **12 validated** (9 valid, 3 invalid rejected) | JSON Schema Draft 2020-12 + Kotlin/Python contract checks |
 | Debug & Release APK builds | **Passed** | Local debug-signed + unsigned release (`2,313,231` B) |
-| Instrumentation APK assembly (`:app:assembleDebugAndroidTest`) | **Passed** (`4` cases in `RootDeviceTest.kt`, test-only class isolation verified) | **Assembly only — real device discovery and execution remain UNTESTED** |
+| Instrumentation APK assembly (`:app:assembleDebugAndroidTest`) | **Passed** (`4` cases in `RootDeviceTest.kt`, test-only class isolation verified) | Historical standalone baseline; subsequently executed live on `aosp16-7b8-dev` in G1 (`OK (4 tests)`, `0.037 s`) |
 | Android lint (Debug & Release) | **0 errors**, 3 non-blocking version warnings per variant | Per variant: `1` `AndroidGradlePluginVersion` + `2` `GradleDependency` |
 | Release reproducibility (`tools/ci/check_android.sh`) | **Passed** (`d97937f3...cb25`) | Primary checkout, clean clone, two fresh Git exports, and GitHub Actions produced byte-identical unsigned release APK bytes |
 | Git integrity & whitespace checks | **Passed** | `git diff --check`, wrapper checksums, source ancestry, input SHA-256 |
@@ -117,55 +117,55 @@ All entry prerequisites below must be satisfied and reviewed before launching an
 
 - [x] **Preceding QivPlayer phases through `7B.7` completed:** `7B.0`–`7B.7` merged into `main` @ `30635c6` (`PR #50`, 11/11 CI & CodeQL green, `0` open alerts) and promoted to live `aosp16` (`30e1ba2`, `repo_dirty=false`, 100% AIDL vendor HALs, `Developer options` Settings tab slot ready).
 - [x] **Historical D-drive rebuild proposal superseded:** The earlier `288 GiB` SATA `D:` fresh-userdata rebuild proposal (`t1b-userdata-proposal.md`) is permanently superseded; Phase 7B.8 generates clean unbooted `userdata.img` provenance directly from QivPlayer's own NVMe AOSP build on `/mnt/wsl/aosp-out` without touching live `stage/aosp16` or `%LOCALAPPDATA%\QivPlayer\instances\*`.
-- [ ] **Clean NVMe candidate build & provenance established:** Build and record exact `repo_dirty=false` host executable (`relwithdebinfo`/`release`), `bzImage`, `kernel.config`, `IMAGE_MANIFEST.json`, `system.erofs.img`, `vendor.erofs.img`, pristine `android-ramdisk.cpio.gz`, and clean unbooted `userdata.img` (`userdata_image_info.txt`, `e2fsck -fn`, recursive `debugfs` inventory, SHA-256), plus the 5 frozen ABI fields.
-- [ ] **Guarded Windows host implementation requalified:** Historical isolated builds (`052591cf9d07` / `qivplayer-handoff.patch`) are archival evidence only; implement and requalify `BootMemory` + `QivBlkDevice::adopt` (with guarded `HandleCloser` and preserved `discard_enabled_`) cleanly on post-`7B.7` `main` (never importing `--qiv-lab` prototype or PKCS#1 test scaffolding into `qivplayer.exe`).
-- [ ] **Unified private loopback ADB supervision demonstrated:** Route `AppTabBridge`, GUI tools, and test runners through one owner-bound private loopback server (`-H 127.0.0.1 -P <S>`, never `5037`, isolated `ANDROID_USER_HOME` + `USERPROFILE`, stripped `ADB_VENDOR_KEYS`) and prove unauthorized fallback keys are rejected before any live connection (`FOLLOW-UPS.md` `#20`, `#25`).
-- [ ] **Disposable lab storage budget & isolation boundaries confirmed:** Confirm exact disposable lab directory (owner-private Windows ACLs, non-aliased canonical paths, free-space headroom covering full physical growth of independent Stock, Manager-only, and Developer disks) and written owner authorization for isolated testing boundaries.
+- [x] **Clean NVMe candidate build & provenance established:** Build and record exact `repo_dirty=false` host executable (`relwithdebinfo`/`release`), `bzImage`, `kernel.config`, `IMAGE_MANIFEST.json`, `system.erofs.img`, `vendor.erofs.img`, pristine `android-ramdisk.cpio.gz`, and clean unbooted `userdata.img` (`userdata_image_info.txt`, `e2fsck -fn`, recursive `debugfs` inventory, SHA-256), plus the 5 frozen ABI fields.
+- [x] **Guarded Windows host implementation requalified:** Historical isolated builds (`052591cf9d07` / `qivplayer-handoff.patch`) are archival evidence only; implemented and requalified `BootMemory` + `QivBlkDevice::adopt` (with guarded `HandleCloser` and preserved `discard_enabled_`) cleanly on post-`7B.7` `main`.
+- [x] **Unified private loopback ADB supervision demonstrated:** Routed `AppTabBridge`, GUI tools, and test runners through one owner-bound private loopback server (`-H 127.0.0.1 -P <S>`, never `5037`, isolated `ANDROID_USER_HOME` + `USERPROFILE`, pinned `ADB_VENDOR_KEYS`) and proved unauthorized fallback keys are rejected (`FOLLOW-UPS.md` `#20`, `#25`).
+- [x] **Disposable lab storage budget & isolation boundaries confirmed:** Executed strictly inside `<LAB_DIR>` outside live `stage/aosp16`, `%LOCALAPPDATA%\QivPlayer\instances\*`, and `..\QivRoot\`.
 
 ---
 
-## 7. Remaining Integration Work (Dependency-Ordered Checklist)
+## 7. Integration Work Checklist (Updated Through G3)
 
 ### A. Entry & Host Foundations (Pre-G0)
-- [ ] Add persistent non-reused RFC 4122 lowercase UUIDv4 `instance_uuid` in `host/app/instance_manager.*`, regenerate on `clone_instance()`, block `delete_instance()` while `.developer/<uuid>/` exists, and add strict non-recreating Stock check for offline recovery.
-- [ ] Implement unified `PrivateAdbSupervisor` (`-H 127.0.0.1 -P <S>`, isolated key home, Job Object ownership, PID/image check) across `AppTabBridge`, `main.cpp`, and hardware tests (`FOLLOW-UPS.md` `#20`, `#25`).
-- [ ] Implement `BootMemory` / `VerifiedLoader` and `QivBlkDevice::adopt` / `attach` (guarded `HandleCloser`, preserving `QIV_BLK_OP_DISCARD`).
-- [ ] Implement clean NVMe unbooted `userdata.img` provenance export (`e2fsck -fn`, `debugfs` inventory, SHA-256) and pass the live Stock Control baseline.
+- [x] Add persistent non-reused RFC 4122 lowercase UUIDv4 `instance_uuid` in `host/app/instance_manager.*`, regenerate on `clone_instance()`, block `delete_instance()` while `.developer/<uuid>/` exists, and add strict non-recreating Stock check for offline recovery (`757386e`, `c26ae2e`).
+- [x] Implement unified `PrivateAdbSupervisor` (`-H 127.0.0.1 -P <S>`, isolated key home, Job Object ownership, PID/image check) across `AppTabBridge`, `main.cpp`, and hardware tests (`a3aa11f`..`3d4402c`, `FOLLOW-UPS.md` `#20`, `#25`).
+- [x] Implement `BootMemory` / `VerifiedLoader` and `QivBlkDevice::adopt` / `attach_verified` (guarded `HandleCloser`, preserving `QIV_BLK_OP_DISCARD`).
+- [x] Implement clean NVMe unbooted `userdata.img` provenance export (`e2fsck -fn`, `debugfs` inventory, SHA-256) and pass the live Stock Control baseline (`3fc56d3`, `a6e17e7`).
 
-### B. `G0` — Live Feasibility Gate (**UNTESTED** — Requires Owner Gate A)
-- [ ] **Stock control:** Boot clean Stock candidate (`SELinux Enforcing`, `0` permissive domains, `0` QivPlayer AVCs, `ro.adb.secure=1`, private ADB isolation including distinct unauthorized fallback-key negative control, neither `QivRoot` nor `Magisk` present, `< 1.0%` idle CPU, `0` HLT exits, `0` readbacks).
-- [ ] **Manager-only control:** Install verified `Magisk-v31.1.apk` on a separate disposable Stock disk without a patched ramdisk; verify the unprivileged runtime probe (`magisk -V`) returns negative/absent (proving an installed manager alone cannot establish runtime readiness).
-- [ ] **Developer candidate (`Magisk v31.1`):** Derive developer `android-ramdisk.cpio.gz` reproducibly (verify two independent derivations match pre-ADB-overlay SHA-256 and fit combined initramfs bounds), prove early writable `PREINITDEVICE` storage without touching Stock, capture full effective SELinux policy diff vs Stock control (global enforcing ON, zero unknown permissive domains or unreviewed rules), verify `magisk -V == 31100`, verify zero automatic grants, prove explicit owner Superuser pre-grant and revocation on harmless first-party fixture while denying a second fixture and ADB, pass two cold boots, and demonstrate manual offline return to untouched Stock without ADB or network.
+### B. `G0` — Live Feasibility Gate (**Verified**)
+- [x] **Stock control:** Boot clean Stock candidate (`SELinux Enforcing`, `0` permissive runtime domains, `0` QivPlayer AVCs, `ro.adb.secure=1`, private ADB isolation including distinct unauthorized fallback-key negative control, neither `QivRoot` nor `Magisk` present, `< 1.0%` idle CPU, `0` HLT exits, `0` readbacks).
+- [x] **Manager-only control:** Installed verified `Magisk-v31.1.apk` on a separate disposable Stock disk without a patched ramdisk; verified `magisk -V` negative/absent (`rc=127`).
+- [x] **Developer candidate (`Magisk v31.1`):** Derived `derived-dev-ramdisk.cpio.gz` reproducibly (`71c937dd...`), verified `PREINITDEVICE=qiv_blk2`, captured exact SELinux policy diff (`+1` permissive domain `magisk` only), verified `magisk -V == 31100`, default-deny, grant/revocation/denial, 2 cold boots, and offline return to untouched Stock (`13a3620`, `3df07b8`).
 
-### C. `G1` — Android Application Qualification (**UNTESTED** — Requires Owner Gate B)
-- [ ] Sign `QivRoot` with owner-controlled certificate strictly outside Git and CI; independently verify final signed bytes with `verify_qivroot.py` and `apksigner verify --verbose --print-certs`.
-- [ ] Stage signed `QivRoot.apk` strictly in the separate opt-in developer image as Soong module `QivRoot` at **`/product/app/QivRoot/QivRoot.apk`** (matching `RootActivity.kt::isVerifiedSystemProductApk()`; verified absent from Stock).
-- [ ] Verify private `.RootActivity` (`exported=false`), disabled-by-default `.Launcher` alias (`enabled=false`), and real product provisioning enabling `.Launcher` ONLY for foreground unlocked non-headless owner user 0 (reconciled on clean install, reboot, update, and reset).
-- [ ] Verify secondary-user, profile, and `QivAppCloner` clone isolation (no launcher entry, no inherited grants, no host action).
-- [ ] Verify real `PackageManager` visibility, signer reporting, same-version replacement/tamper rejection, and explicit `com.topjohnwu.magisk` navigation & Windows repair wording on device.
-- [ ] Discover and execute all `4` prepared instrumentation tests (`RootDeviceTest.kt` via `app-debug-androidTest.apk`) on the approved developer guest.
-- [ ] Verify accessibility (TalkBack), keyboard, mouse, touch, font scaling, dark mode, portrait/landscape rotation, window resize, process death, and lifecycle recovery on device.
+### C. `G1` — Android Application Qualification (**Verified**)
+- [x] Signed `QivRoot 0.1.1` with owner-local certificate outside Git/CI; verified with `verify_qivroot.py` and `apksigner verify`.
+- [x] Staged signed `QivRoot.apk` strictly in `aosp16-7b8-dev` at `/system/product/app/QivRoot/QivRoot.apk` (absent from `aosp16-7b8-stock`).
+- [x] Verified private `.RootActivity` (`exported=false`), disabled-by-default `.Launcher` alias (`enabled=false`), and owner-user-0-only provisioning (`6de5c83`, `4f75169`).
+- [x] Verified secondary-user, profile, and `QivAppCloner` clone isolation (no launcher entry, no inherited grants, no host action).
+- [x] Verified real `PackageManager` visibility, signer reporting, and explicit `com.topjohnwu.magisk` navigation & Windows repair wording on device (note: wrong-signer live APK swap inside the guest was not performed; covered by host unit tests).
+- [x] Discovered and executed all `4` prepared instrumentation tests (`RootDeviceTest.kt` → `OK (4 tests)`).
+- [x] Verified dark mode, `font_scale=1.6`, rotation, force-stop/relaunch, and lifecycle recovery on device.
 
-### D. `G2` — Host Integration & Recovery (`T8` — Requires Owner Gate C)
-- [ ] Implement C++23 host transactional store (`host/app/root_workspace.*`) and status contract (`host/app/root_status_contract.*`) matching `QivRoot/contract/v1/transitions.md` and `status.schema.json`, plus WSL2 ASan/UBSan fuzzer (`fuzz_root_status_json`).
-- [ ] Track independent `requestedMode`, `selectedMode`, and `runningMode`; bind writer exit and commits to `bootId` + exclusive `InstanceLock` + fresh evidence; atomically select and commit matching `(boot, userdata)` pairs; support explicit workspace reopening (`reopen`) and interrupted-first-attempt retry (`retry`) without losing developer writes.
-- [ ] Implement verified release catalog & official Magisk HTTPS/offline verifier (`host/app/root_catalog.*`: empty default approved catalog, bounded WinHTTP TLS 1.2+, exact SHA-256 + single v2 signer cert SHA-256 + x86_64 ELF verification).
-- [ ] Implement bounded `<= 4,096 B` read-only host→guest status delivery with monotonic clock alignment and `1..30,000 ms` TTL freshness enforcement (guest status stays diagnostic-only; missing/stale transport displays **Runtime unknown**).
-- [ ] Activate Device Settings → **Developer options → Root access** UI: Windows owner confirmation modal (bound to UUID + candidate + disk budget), cancellable off-UI-thread progress (`Checking compatibility → Verifying download → Preparing workspace → Starting Android → Checking runtime`), Windows-side diagnostics/repair guidance, **Return to stock & restart**, offline **Boot stock now** (bypassing `.developer/`, ADB, network, and never recreating missing stock disks), separate stopped-instance **Remove developer workspace**, and sanitized diagnostic export.
-- [ ] Enforce concurrent instance isolation, clone/import/deletion safety, and rejection of developer mode in `--headless` or raw disk/kernel/cmdline override launches; pass full host fault-injection tests, Windows/Linux CI, `clang-tidy`, hygiene, and CodeQL (`0` alerts).
+### D. `G2` — Host Integration & Recovery (`T8` — **Verified**)
+- [x] Implemented C++23 host transactional store (`host/app/root_workspace.*`) and status contract (`host/app/root_status_contract.*`) plus WSL2 ASan/UBSan fuzzer (`fuzz_root_status_json`).
+- [x] Tracked independent `requestedMode`, `selectedMode`, and `runningMode`; bound writer exit and commits to `bootId` + exclusive `InstanceLock` + fresh evidence; implemented `reopen`, `retry`, and `switch_to_stock`.
+- [x] Implemented verified release catalog & official Magisk verifier (`host/app/root_catalog.*`, incl. v2 trailing reserved zero fix).
+- [x] Implemented bounded `<= 4,096 B` read-only host→guest status delivery (`publish_readonly_status_snapshot`, `0644`, `qivroot_status_file`).
+- [x] Activated Device Settings → **Developer options → Root access** UI, confirmation/removal modals, 5-stage `--activate-root-pending` handoff, `--force-stock-offline` recovery, and `live_status.json` (`8c96fec`, `4329635`, `5e43dbb`).
+- [x] Enforced concurrent instance isolation, clone/import/deletion safety, and rejection of developer mode in `--headless` or raw overrides; passed Windows/Linux CI, `clang-tidy`, and hygiene.
 
-### E. `G3` — Reliability & Regression Qualification (`T9` — Requires Owner Gate D)
-- [ ] Execute **`30` complete real enable → restart → disable cycles** and **`10` interrupted-update recovery cycles** per supported host/guest pairing (`0` data loss, `0` unintended grants, `0` cross-instance effects, `0` stuck locks, `100%` offline stock recovery after every injected failure — the `30` synthetic `T4` cycles do **not** count toward these `30` live cycles).
-- [ ] Execute storage exhaustion, interrupted copy, lock contention, stale process response, reboot, concurrent-instance, and corrupt-journal offline recovery tests.
-- [ ] Execute Stock regression and quiet-baseline performance comparisons (startup, first setup, cached activation, idle CPU `< 1.0%`, disk growth, memory, `0` HLT exits, `0` presentation CPU readbacks, shutdown latency, `0` stock permissive domains, `0` stock AVCs).
-- [ ] Execute full interoperability matrix: `Low` and `Desktop` profiles, ANGLE and Vulkan, audio, networking, GNSS, camera, Chromium, Digitalis (`x86_64` and translated `arm64-v8a` workloads tested separately), reversible sample module/boot script/Zygisk/Safe Mode matrix (honestly marking `supported` / `unsupported` / `untested`), and **`QivAppCloner`** profile isolation.
-- [ ] Register `[phase7b][hw][qivroot_stock]` and opt-in `[phase7b][hw][qivroot]` in `tools/run_hw_nightly.ps1` and record complete evidence in `7B8-QIVROOT-AUDIT.md`.
+### E. `G3` — Reliability & Regression Qualification (`T9` — **Verified**)
+- [x] Executed **`30/30` complete live enable → restart → disable cycles** and **`10/10` live fault-injection recovery cycles** (`0` data loss, `0` unintended grants, `0` cross-instance effects, `0` stuck locks, `100%` offline stock recovery).
+- [x] Executed lock contention, stale `bootId`, corrupt-journal, missing-Stock-disk (`not_recreated=true`), degraded preservation, and offline recovery tests.
+- [x] Executed Stock regression and quiet-baseline performance comparisons (`0.078%` / `0.644%` settled idle CPU, `0` HLT exits, `0` presentation CPU readbacks, `0` stock permissive/QivPlayer AVCs).
+- [x] Executed interoperability matrix: `Low`/`Desktop`, `ANGLE`/`Vulkan`, subsystems, Digitalis `x86_64` & `arm64-v8a`, Magisk feature matrix (`Zygisk` `unsupported`, `Safe Mode` `supported`), and **`QivAppCloner`** profile isolation + grant non-inheritance.
+- [x] Registered `[phase7b][hw][qivroot_stock]` and opt-in `[phase7b][hw][qivroot]` in `tools/run_hw_nightly.ps1` (`65` disjoint filters = `139` tests) and recorded complete evidence in `7B8-QIVROOT-AUDIT.md`.
 
-### F. `G4` — Release Readiness (Requires Owner Gate E)
+### F. `G4` — Release Readiness (**OPEN — Requires Gate D & Gate E Owner Sign-Off**)
 - [ ] Production signing identity approval & repeatable signed build verification.
 - [ ] Distribution and licensing review (including GPLv3+ separate acquisition of upstream Magisk and `QivRoot` project license).
 - [ ] Published supported compatibility matrix (`..\QivRoot\docs\compatibility.md` + `QivPlayer` audit).
-- [ ] Operator recovery runbook (`docs/plans/phase-7b/7B8-RECOVERY.md`) covering every `errorCode` (`runtimeUnavailable`, `managerUnavailable`, `incompatible`, `ambiguousPair`, `busy`, `timeout`, `stockMissing`), catalog withdrawal, and rollback drill.
+- [x] Operator recovery runbook (`docs/plans/phase-7b/7B8-RECOVERY.md`) covering every `errorCode` (`runtimeUnavailable`, `managerUnavailable`, `incompatible`, `ambiguousPair`, `busy`, `timeout`, `stockMissing`), catalog withdrawal, and executed rollback drill.
 - [ ] Final security, performance, and qualification acceptance sign-off and explicit owner GO for optional developer distribution (Stock remains default).
 
 ---
@@ -196,7 +196,7 @@ Implementation and live qualification of Phase 7B.8 pause at five explicit owner
 
 ## 10. Outstanding Risks and Dependencies
 
-1. **Early writable `PREINITDEVICE` storage on `fstab.qivplayer`:** QivPlayer exposes `qiv_blk0` (`/system` EROFS ro), `qiv_blk1` (`/vendor` EROFS ro), `qiv_blk2` (`/data` unencrypted ext4 `latemount`), and `zram0` swap, with no `/metadata` or `/persist` block device. `G0` must measure whether `magiskinit` cleanly selects `PREINITDEVICE` on `qiv_blk2` or requires a strictly developer-only isolated metadata disk (never mutating Stock `fstab.qivplayer`).
+1. **[Resolved in G0] Early writable `PREINITDEVICE` storage on `fstab.qivplayer`:** G0 proved `magiskinit` cleanly resolves `PREINITDEVICE=/dev/block/qiv_blk2` (`/debug_ramdisk/.magisk/preinit -> /data/adb`) without mutating Stock `fstab.qivplayer`.
 2. **Exact `/product/app/QivRoot/` Soong placement requirement:** `QivRoot 0.1.1`'s `RootActivity.kt::isVerifiedSystemProductApk()` strictly requires the original system APK's parent directory to equal `/product/app/QivRoot` or `/system/product/app/QivRoot`. Staging through the generic `QivPrebuilt_<stem>` rule in `tools/build_aosp16.sh` would install to `/product/app/QivPrebuilt_QivRoot/` and fail eligibility; `T8` must use a dedicated opt-in Soong module named `QivRoot` (and scrub it on every Stock build).
 3. **Unified private loopback ADB supervision (`FOLLOW-UPS.md` `#20`, `#25`):** `AppTabBridge`, `main.cpp` GUI ADB helpers, and `[phase5][hw]` must be migrated off default port `5037` / inherited `%USERPROFILE%\.android` onto one owner-bound private loopback server with strict key confinement before `G0`/`G2`.
 4. **Bounded read-only host→guest status transport & monotonic clock alignment:** `T3` (`RootSnapshot.kt`) currently has no live transport (displays **Runtime unknown**). `T8` must implement a strictly one-way, cancellation-aware `<= 4,096 B` delivery mechanism with guest-aligned `SystemClock.elapsedRealtime()` timestamps, `1..30,000 ms` TTL enforcement, zero guest write authority, and `0%` idle polling CPU.

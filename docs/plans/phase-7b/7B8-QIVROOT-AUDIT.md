@@ -3,7 +3,7 @@
 
 **Date:** 2027-01-01
 **Branch:** `feat/phase-7b8b-qivroot-qualification` (forked from `main` @ `3d4402c`)
-**Status:** **G0 Disposable Lab Feasibility Executed** — Sequential Stock, Manager-only, and Developer (`Magisk v31.1`) controls completed on WHPX inside an isolated disposable lab directory (`<LAB_DIR>`, owner-only ACLs). Stock staging, live user instances, and the companion `QivRoot` repository remained unmodified. **No pairing or signing identity is approved** (`builtin_approved_root_catalog()` remains empty; `approval=unapproved`).
+**Status:** **`G0`–`G3` Verified — Approval Gate D (Developer Preview) & Approval Gate E (Optional Distribution) Explicitly OPEN** — All four gates (`G0` disposable feasibility, `G1` owner-signed `QivRoot 0.1.1` device qualification, `G2` host integration, and `G3` `30+10` live cycles, interop matrix, quiet Stock regression baseline, rollback drill, and `7B8-RECOVERY.md`) are verified inside isolated disposable lab directories. Stock staging, live user instances, and companion `QivRoot` remained unmodified. *(Sections 1–7 preserve the historical G0 snapshot and Section 8 preserves the historical G1 snapshot before G2 catalog registration.)*
 
 ---
 
@@ -191,7 +191,7 @@ Clean Stock templates `aosp16-7b8-stock/userdata.clean.ext4.img` (`cddf1e0e6484c
 - **Live C++ read-only status snapshot delivery:** Invoked compiled `qiv::app::read_guest_monotonic_ms()` + `qiv::app::publish_readonly_status_snapshot()` over `PrivateAdbSupervisor` (`uptime_ms=88660`), atomically committing a `541`-byte schema-v1 JSON snapshot to `/data/misc/qivroot/status.json` (`0644`, `u:object_r:qivroot_status_file:s0`) inside `/data/misc/qivroot` (`0755 shell:system`, `u:object_r:qivroot_status_file:s0`). Verified via `run-as com.qivplayer.qivroot.debug` (`u:r:runas_app:s0`, member of `untrusted_app_all` in `plat_sepolicy.cil`): read succeeded (`rc=0`, exact `541` B payload), while append/write (`rc=1`), unlink (`rc=1`), and sibling creation (`rc=1`) all failed with `Permission denied`.
 - **SELinux & crash audit:** `dmesg` on both initial qualification and cold-reboot tap run reported `permissive=0`, `qiv_avcs=0`, `magisk_avcs=0`, `devroot_avcs=0`, and empty `logcat -d -b crash`.
 
-**Open notes:** Live G1 tested `QivRoot 0.1.1` on `aosp16-7b8-dev` with `Magisk-v31.1.apk` installed; combined runtime status UI rendering inside `QivRoot` (reading `/data/misc/qivroot/status.json`) and wrong-signer APK negative testing remain for subsequent G2/G3 work. `builtin_approved_root_catalog()` remains empty.
+**Historical G1 snapshot notes:** Live G1 originally tested `QivRoot 0.1.1` on `aosp16-7b8-dev` with `Magisk-v31.1.apk` installed while `builtin_approved_root_catalog()` was still empty prior to G2. Combined host integration and G3 qualification are recorded in Sections 9–14 below (wrong-signer live APK swap in the guest remains untested outside host `[phase7b8][root_catalog]` unit tests).
 
 ---
 
@@ -252,7 +252,7 @@ All `10` scenarios ran live on a separate disposable instance (`g3-faults`) and 
 | 2 | `AfterPointerReplace` (`ambiguous=True`, `op=verifying`, `writerExited=True`) | Normal launch failed closed on in-window recovery banner (no VM/ADB booted) | **PASS** |
 | 3 | `CorruptOperationJson` | Normal launch failed closed on recovery banner | **PASS** |
 | 4 | `CorruptStateJson` | Normal launch failed closed on recovery banner | **PASS** |
-| 5 | `BadMagiskApkSignature` | `[phase7b8][root_catalog]` rejected tampered/dual-signed/malformed APKs (`rc=0`) | **PASS** |
+| 5 | `BadMagiskApkSignature` | Offline catalog negative unit test (`[phase7b8][root_catalog]`) rejected tampered/dual-signed/malformed APKs (`rc=0`; not run via GUI download path) | **PASS** |
 | 6 | `BadDerivedRamdiskHash` (1-byte flip) | Normal launch failed closed on SHA-256 mismatch | **PASS** |
 | 7 | `ConcurrentLockContention` (exclusive Win32 lock) | Second launch refused cleanly (`Busy`), lock released afterward | **PASS** |
 | 8 | `StaleBootId` (`--activate-root-pending <wrong-uuid>`) | Launch failed closed on journal `bootId` mismatch | **PASS** |
@@ -269,15 +269,16 @@ All `10` scenarios ran live on a separate disposable instance (`g3-faults`) and 
 |---|---|---|
 | `Low` profile (`1 GiB`) — Stock / Developer | **PASS / PASS** | `getenforce=Enforcing`, `magisk -V == 31100` |
 | `Desktop` profile (`4 GiB`) — Stock / Developer | **PASS / PASS** | `getenforce=Enforcing`, `magisk -V == 31100` |
-| Graphics backends — `ANGLE` / `Vulkan` (Developer) | **PASS / PASS** | Clean boot & teardown on both `--gfx-backend angle` and `vulkan` |
-| Audio HAL service (Developer) | `supported` | Present in live `service list` |
-| Networking (`wlan0` IPv4 check) | `untested` | `ip -4 addr show wlan0` returned no IPv4 line during early post-boot snapshot (retest with `eth0`/settled link check in future sweep) |
-| GNSS HAL service (Developer) | `supported` | Present in live `service list` |
-| Camera HAL service (Developer) | `supported` | Present in live `service list` |
-| Chromium (`org.chromium.chrome`) | `supported` | Package present on Developer guest |
+| Graphics backends — `ANGLE` (Developer `Low`) | **PASS** | `vendor_sku=angle`, `ro.opengles.version=196608`, SurfaceFlinger `GLES` active on ANGLE Direct3D11 |
+| Graphics backends — `Vulkan` (Developer `Desktop`) | **PASS** | `vendor_sku=vk13`, `ro.opengles.version=196610`, SurfaceFlinger `GLES` active on ANGLE Vulkan (`1.4.357`) |
+| Audio HAL service (Developer) | `service-present (functional untested)` | Present in live `service list` |
+| Networking (Developer IPv4) | `up (intermittent timing)` | Observed `inet 10.0.2.15/24` on `wlan0` in prior `interop` run; immediate post-boot `ip -4 addr` returned no non-loopback IPv4 before DHCP settled on latest run |
+| GNSS HAL service (Developer) | `service-present (functional untested)` | Present in live `service list` |
+| Camera HAL service (Developer) | `service-present (functional untested)` | Present in live `service list` |
+| Chromium (`org.chromium.chrome`) | `package-present (launch untested)` | Package present on Developer guest |
 | Digitalis `x86_64` (`QivRootProbeA`) | `supported` | Activity executed cleanly alongside Magisk v31.1 |
-| Digitalis `arm64-v8a` (`qiv_arm64_game_apk.apk`) | `supported` | `install_rc=0`, `ro.product.cpu.abilist=x86_64,arm64-v8a` |
-| `QivAppCloner` (`USER_TYPE_PROFILE_CLONE`, user `10`) | **PASS** | `qivroot_hidden=true`, `magisk_hidden=true`, `launcher_hidden=true` (zero inherited grants) |
+| Digitalis `arm64-v8a` (`com.qivplayer.arm64game`) | `supported` | `qiv_arm64_game_apk.apk` `install_rc=0`, `am start -W` `start_rc=0` (`Status: ok`, `LaunchState: COLD`), `pid_observed=1852`, `crash_log_empty=true`, `abilist=x86_64,arm64-v8a` |
+| `QivAppCloner` (`USER_TYPE_PROFILE_CLONE`, user `10`) | **PASS** | `qivroot_hidden=true`, `magisk_hidden=true`, `launcher_hidden=true`; distinct UIDs `owner=10081` vs `clone=1010081`; with ONLY user `0` pre-granted, user `0` `su` returned `rc=0 uid=0(root)`, clone user `10` returned `rc=13 Permission denied`, and revoking user `0` restored `rc=13 Permission denied` (`user0_grant_not_inherited=true`) |
 | Interactive Settings smoke (`--settings --instance g3-main`) | **PASS** | Alive `2.5 s`, clean `WM_CLOSE` exit `0` |
 | Catalog withdrawal & rollback drill (`boot.json` hash mismatch) | **PASS** | Normal launch rejected (`withdrawn_dev_rejected=true`); `--force-stock-offline` recovered untouched Stock (`stock_data_intact=true`); see `7B8-RECOVERY.md` |
 
@@ -285,7 +286,7 @@ All `10` scenarios ran live on a separate disposable instance (`g3-faults`) and 
 
 | Feature | Native `x86_64` | Digitalis `arm64-v8a` | Status Notes |
 |---|---|---|---|
-| Daemon runtime (`magisk -V == 31100`) | `supported` | `supported` (coexistence) | Verified across `30/30` cycles; `qiv_arm64_game_apk.apk` installs with `abilist=x86_64,arm64-v8a` |
+| Daemon runtime (`magisk -V == 31100`) | `supported` | `supported` (coexistence) | Verified across `30/30` cycles; `com.qivplayer.arm64game` launched cleanly (`Status: ok`, `pid=1852`, `crash_log_empty=true`, `abilist=x86_64,arm64-v8a`) |
 | Superuser (default-deny, pre-grant, revoke, cold-boot) | `supported` | `untested` | `0` unintended grants across `30/30` cycles |
 | Reversible module (Magic Mount) | `supported` | `untested` | `qiv_g0_marker` & `qiv_g3_marker` verified loaded & cleanly removed |
 | Boot script (`/data/adb/service.d/`) | `supported` | `untested` | `99_qiv_g0_test.sh` verified in G0 |
@@ -300,13 +301,13 @@ All `10` scenarios ran live on a separate disposable instance (`g3-faults`) and 
 | Metric | Stock Control | Developer (`Magisk v31.1`) | Delta |
 |---|---:|---:|---:|
 | First-time workspace setup (`setup` incl. APK/fix_env) | — | `84.04 s` | One-time opt-in cost |
-| Cached activation (`--activate-root-pending` reopen) | — | `15.74 s` | `+4.18 s` vs Stock boot |
+| Cached activation (`--activate-root-pending` reopen) | — | `15.46 s` | `+4.10 s` vs Stock run (`11.36 s`) |
 | Cold boot (`sys.boot_completed=1`, `30`-cycle median) | `11.52 s` | `15.54 s` | `+4.02 s` |
 | Graceful `WM_CLOSE` shutdown (`30`-cycle median) | `449.8 ms` | `559.2 ms` | `+109.4 ms` |
 | Settled idle host CPU (`qiv_host_tests.exe`, quiet window) | **`0.078%`** (`qivroot_stock`) / **`0.644%`** (post-recovery) | — | Both strictly `< 1.0%` |
-| Immediate post-boot `6 s` `qivplayer.exe` CPU sample *(unsettled)* | `1.675%` | `0.979%` | Single short sample right after `CE=true` |
-| Host working-set RSS (`qivplayer.exe`) | `1,195.99 MiB` | `1,214.30 MiB` | `+18.31 MiB` |
-| NTFS allocated userdata (`30` cycles) | `4,640.4 MiB` (`52.15 GiB` logical) | `691.4 MiB` (`2.0 GiB` logical) | Developer workspace stayed compact (`+89.6 MiB` over 30 boots) |
+| Immediate post-boot `6 s` `qivplayer.exe` CPU sample *(unsettled)* | `1.594%` | `0.687%` | Single short sample right after `CE=true` |
+| Host working-set RSS (`qivplayer.exe`) | `1,197.38 MiB` | `1,219.00 MiB` | `+21.62 MiB` |
+| NTFS allocated userdata (`30` cycles + interop) | `4,664.06 MiB` (`52.15 GiB` logical) | `753.94 MiB` (`2.0 GiB` logical) | Developer workspace stayed compact (`+89.6 MiB` across 30 cycles) |
 | WHPX HLT exits / Presentation CPU readbacks | **`0` / `0`** | **`0` / `0`** | Unchanged |
 
 ---

@@ -1259,7 +1259,9 @@ TEST_CASE(
         REQUIRE(clone_launcher.has_value());
         REQUIRE(clone_launcher->stdout_text.find("com.qivplayer.qivroot/.Launcher") == std::string::npos);
 
-        // Neither unprivileged shell nor clone profile may gain implicit su access.
+        // Verify unprivileged owner shell (uid=2000) cannot gain implicit su access.
+        // Note: full post-fix_env clone-UID grant non-inheritance (user 0 granted vs clone user denied)
+        // is executed live by tools/run_phase7b8_g3_cycles.py --phase interop.
         const auto su_deny = adb_shell(L"/debug_ramdisk/magisk su -c id");
         REQUIRE(su_deny.has_value());
         REQUIRE(su_deny->exit_code != 0);
