@@ -51,6 +51,7 @@ add_executable(qiv_host_tests
     test_phase7b_gnss.cpp
     test_phase7b_hal_realism.cpp
     test_phase7b_hw.cpp
+    test_phase7b_qivroot_hw.cpp
     test_qiv_video.cpp
     test_gpu_worker_ipc.cpp
     test_gpu_worker_hw.cpp
