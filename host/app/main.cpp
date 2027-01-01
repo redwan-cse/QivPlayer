@@ -2141,6 +2141,7 @@ int main(int argc, char** argv) {
                                     stock_verified.error().message);
                             }
                             verified_artifacts = std::move(*stock_verified);
+                            root_store.clear_live_status_snapshot(out.active_instance->instance_uuid);
                             out.active_root_mode = qiv::app::RootMode::Stock;
                         } else if (!opts_copy.activate_root_pending_boot_id.empty()) {
                             if (!dev_root_allowed) {
@@ -2319,6 +2320,7 @@ int main(int argc, char** argv) {
                                     stock_verified.error().message);
                             }
                             verified_artifacts = std::move(*stock_verified);
+                            root_store.clear_live_status_snapshot(out.active_instance->instance_uuid);
                             out.active_root_mode = qiv::app::RootMode::Stock;
                         }
                     } else {
@@ -2908,6 +2910,7 @@ int main(int argc, char** argv) {
     bool gms_completion_handled = false;
     std::string gms_install_target_id;
     bool restart_on_exit = false;
+    bool restart_force_stock_offline = false;
     uint32_t next_reboot_count = 0u;
     bool vm_exit_handled = false;
 
@@ -3206,6 +3209,7 @@ int main(int argc, char** argv) {
                                   : qiv::app::RootRunningMode::Stock;
         } else if (target_running_elsewhere) {
             if (disk.live_status.has_value() &&
+                disk.live_status->file_age_ms < qiv::app::kMaxRootObservationTtlMs &&
                 disk.live_status->snapshot.running_mode != qiv::app::RootRunningMode::Stopped) {
                 ui.running_mode = disk.live_status->snapshot.running_mode;
             } else {
@@ -4011,7 +4015,11 @@ int main(int argc, char** argv) {
                                                 snap.manager.expires_at_ms =
                                                     obs->guest_observed_ms + qiv::app::kMaxRootObservationTtlMs;
                                                 snap.build_id = tuple_copy.tuple_id;
-                                                snap.magisk_version = obs->magisk_version;
+                                                snap.magisk_version =
+                                                    (obs->magisk_version.has_value() &&
+                                                     !obs->magisk_version->empty())
+                                                        ? obs->magisk_version
+                                                        : std::nullopt;
                                                 snap.error_code = decision.error_code;
                                                 snap.retryable = decision.retryable;
                                                 write_host_live(snap);
@@ -4215,6 +4223,7 @@ int main(int argc, char** argv) {
                             5.0);
                     } else if (active_instance.has_value() && active_instance->id == target_id) {
                         restart_on_exit = true;
+                        restart_force_stock_offline = force_offline;
                         PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
                     }
                 } else if (!rctrl.detail.empty()) {
@@ -5763,6 +5772,11 @@ int main(int argc, char** argv) {
                             }
                             Sleep(200u);
                         }
+                        // Graceful stop only on activation timeout; never TerminateProcess a VM session.
+                        (void)instance_mgr.signal_instance_stop(target_id);
+                        if (proc_guard.h != nullptr) {
+                            (void)WaitForSingleObject(proc_guard.h, 15000u);
+                        }
                         return std::unexpected("timed out waiting for developer activation");
                     };
                     if (root_controller.start_enable(std::move(req))) {
@@ -6085,10 +6099,9 @@ int main(int argc, char** argv) {
             }
         }
         root_workspace_store.clear_live_status_snapshot(active_instance->instance_uuid);
+    } else if (active_instance.has_value()) {
+        root_workspace_store.clear_live_status_snapshot(active_instance->instance_uuid);
     }
-    root_controller.request_cancel();
-    root_controller.join();
-    root_ui_worker.stop();
     boot_worker.cancel();
     boot_worker.join();
     if (auto leftover = boot_worker.take_result(); leftover.has_value()) {
@@ -6179,6 +6192,12 @@ int main(int argc, char** argv) {
     active_lock.release();
     child_restart_handoff.release();
 
+    // Join root workers strictly after VM shutdown and InstanceLock release so self-stop
+    // actions in an Emulator window never deadlock waiting for their own lock.
+    root_controller.request_cancel();
+    root_controller.join();
+    root_ui_worker.stop();
+
     if (restart_on_exit && !managed_exit_id.empty()) {
         if (spawn_qivplayer_instance_process(
                 effective_android_dir,
@@ -6189,7 +6208,8 @@ int main(int argc, char** argv) {
                 static_cast<uint32_t>(GetCurrentProcessId()),
                 opts.uncapped,
                 opts.keymap_path,
-                next_reboot_count)) {
+                next_reboot_count,
+                restart_force_stock_offline)) {
             // Briefly await the child process opening its own handoff handle before exiting.
             parent_restart_handoff.wait(500u);
         }

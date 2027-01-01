@@ -1201,3 +1201,163 @@ TEST_CASE(
     CHECK(insp->selected_mode == RootMode::Stock);
     CHECK_FALSE(insp->pending_generation.has_value());
 }
+
+TEST_CASE(
+    "start_enable does not mutate operation.json when InstanceLock stays held, and Degraded status omits empty magisk_version",
+    "[root_controller][phase7b8]") {
+    using namespace qiv::app;
+
+    // 1. Degraded/Absent RootStatusSnapshot serializes cleanly with magisk_version == std::nullopt
+    //    and rejects engaged empty string "".
+    {
+        const std::string uuid = generate_instance_uuid();
+        const std::string boot_id = generate_instance_uuid();
+        RootStatusSnapshot snap{};
+        snap.schema = kRootStatusSchemaVersion;
+        snap.instance_id = uuid;
+        snap.generation = 1u;
+        snap.boot_id = boot_id;
+        snap.sequence = 1u;
+        snap.selected_mode = RootMode::Developer;
+        snap.running_mode = RootRunningMode::Developer;
+        snap.phase = RootPhase::Degraded;
+        snap.runtime.state = RootRuntimeState::Absent;
+        snap.runtime.source = std::string(kRootRuntimeSource);
+        snap.runtime.observed_at_ms = 100u;
+        snap.runtime.expires_at_ms = 100u + kMaxRootObservationTtlMs;
+        snap.manager.state = RootManagerState::Unknown;
+        snap.manager.source = std::string(kRootManagerSource);
+        snap.manager.observed_at_ms = 100u;
+        snap.manager.expires_at_ms = 100u + kMaxRootObservationTtlMs;
+        snap.build_id = "test-build";
+        snap.magisk_version = std::nullopt;
+        snap.error_code = RootErrorCode::RuntimeUnavailable;
+        snap.retryable = true;
+        CHECK(serialize_root_status_json(snap).has_value());
+
+        snap.magisk_version = std::string{};
+        CHECK_FALSE(serialize_root_status_json(snap).has_value());
+
+        // Default RootProbeObservation carries disengaged magisk_version.
+        const RootProbeObservation default_obs{};
+        CHECK_FALSE(default_obs.magisk_version.has_value());
+    }
+
+    // 2. Held InstanceLock on launch_pending timeout prevents record_writer_exit() mutation
+    //    and returns RootErrorCode::Timeout (retryable = true).
+    TempDir tmp("qiv_root_held_lock_timeout");
+    const auto stock_stage = tmp.path / "stage" / "aosp16";
+    const auto dev_stage = resolve_developer_stage_dir(stock_stage);
+    const auto kernel_path = tmp.path / "bzImage";
+    const auto instances_dir = tmp.path / "instances";
+    const auto cache_dir = tmp.path / "cache";
+
+    const auto bz_bytes = make_pattern(2048u, 0x41u);
+    const auto stock_sys = make_pattern(4096u, 0x42u);
+    const auto stock_ven = make_pattern(4096u, 0x43u);
+    const auto stock_rd = make_pattern(1024u, 0x44u);
+    const auto stock_ud = make_pattern(8192u, 0x45u);
+    const auto dev_sys = make_pattern(4096u, 0x46u);
+    const auto dev_ven = make_pattern(4096u, 0x47u);
+    const auto dev_pristine_rd = make_pattern(1024u, 0x48u);
+    const auto dev_derived_rd = make_pattern(1536u, 0x49u);
+
+    write_bytes(kernel_path, bz_bytes);
+    write_bytes(stock_stage / "system.erofs.img", stock_sys);
+    write_bytes(stock_stage / "vendor.erofs.img", stock_ven);
+    write_bytes(stock_stage / "android-ramdisk.cpio.gz", stock_rd);
+    write_bytes(stock_stage / "userdata.ext4.img", stock_ud);
+    write_bytes(stock_stage / "userdata.clean.ext4.img", stock_ud);
+    write_bytes(dev_stage / "system.erofs.img", dev_sys);
+    write_bytes(dev_stage / "vendor.erofs.img", dev_ven);
+    write_bytes(dev_stage / "android-ramdisk.cpio.gz", dev_pristine_rd);
+
+    const auto apk = build_minimal_valid_magisk_apk();
+    const auto apk_path = cache_dir / "magisk.apk";
+    write_bytes(apk_path, apk.bytes);
+
+    InstanceManager mgr(instances_dir);
+    auto inst = mgr.create_instance("Held Lock Test", stock_stage / "userdata.ext4.img");
+    REQUIRE(inst.has_value());
+
+    RootTupleEntry tuple{};
+    tuple.tuple_id = "held-lock-tuple";
+    tuple.host_commit = "4329635";
+    tuple.abi = "x86_64";
+    tuple.kernel_sha256 = sha256_hex(bz_bytes);
+    tuple.system_sha256 = sha256_hex(dev_sys);
+    tuple.vendor_sha256 = sha256_hex(dev_ven);
+    tuple.pristine_ramdisk_sha256 = sha256_hex(dev_pristine_rd);
+    tuple.userdata_template_sha256 = sha256_hex(stock_ud);
+    tuple.derived_ramdisk_sha256 = sha256_hex(dev_derived_rd);
+    tuple.magisk_version = "31.1";
+    tuple.magisk_version_code = 31100u;
+    tuple.magisk_url = "https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk";
+    tuple.magisk_apk_sha256 = apk.apk_sha256;
+    tuple.magisk_signer_sha256 = apk.signer_sha256;
+    tuple.magisk_expected_bytes = static_cast<uint64_t>(apk.bytes.size());
+
+    RootWorkspaceStore store(mgr.developer_root());
+    InstanceLock held_child_lock;
+    RootActivationController ctrl;
+    RootActivationController::EnableRequest req{};
+    req.store = &store;
+    req.mgr = &mgr;
+    req.instance_id = inst->id;
+    req.stock_stage_dir = stock_stage;
+    req.dev_stage_dir = dev_stage;
+    req.kernel_path = kernel_path;
+    req.cache_dir = cache_dir;
+    req.tuple = tuple;
+    req.child_commits_candidate = true;
+    req.download_magisk = [apk_path](
+                              const RootTupleEntry&,
+                              const std::filesystem::path&,
+                              const std::atomic<bool>&,
+                              std::function<void(uint64_t, uint64_t)>)
+        -> std::expected<std::filesystem::path, std::string> {
+        return apk_path;
+    };
+    req.derive_ramdisk = [dev_derived_rd](
+                             const std::filesystem::path&,
+                             const std::filesystem::path&,
+                             const std::filesystem::path& out_rd,
+                             const RootTupleEntry&,
+                             const std::atomic<bool>&)
+        -> std::expected<std::filesystem::path, std::string> {
+        if (!write_bytes_plain(out_rd, dev_derived_rd)) {
+            return std::unexpected("failed writing derived ramdisk");
+        }
+        return out_rd;
+    };
+    req.launch_pending = [&](const std::string&,
+                             const RootTupleEntry&,
+                             const std::atomic<bool>&,
+                             const std::function<void()>&)
+        -> std::expected<RootProbeObservation, std::string> {
+        auto lk = mgr.acquire_lock(inst->id);
+        if (!lk.has_value()) {
+            return std::unexpected("failed acquiring simulated child lock");
+        }
+        held_child_lock = std::move(*lk);
+        return std::unexpected("timed out waiting for developer activation");
+    };
+
+    REQUIRE(ctrl.start_enable(std::move(req)));
+    REQUIRE(wait_controller_idle(ctrl));
+    const auto st = ctrl.status();
+    CHECK(st.error_code == RootErrorCode::Timeout);
+    CHECK(st.retryable);
+    REQUIRE(held_child_lock.valid());
+
+    // Confirm operation.json stayed unmutated (writerExited == false) while child held the lock.
+    const auto op_path = mgr.developer_instance_dir(inst->instance_uuid) / "operation.json";
+    std::ifstream ifs(op_path, std::ios::binary);
+    REQUIRE(ifs.is_open());
+    const std::string op_json((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    auto parsed = parse_root_operation_json(op_json);
+    REQUIRE(parsed.has_value());
+    CHECK_FALSE(parsed->writer_exited);
+    CHECK(parsed->stage == RootOperationStage::Published);
+    held_child_lock.release();
+}

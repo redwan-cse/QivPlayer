@@ -723,6 +723,13 @@ std::expected<RootProbeObservation, std::string> probe_developer_guest_health(
             } else if (obs.runtime_state == RootRuntimeState::Unknown &&
                        !fallback_indeterminate && res->exit_code == 0) {
                 obs.runtime_state = RootRuntimeState::Incompatible;
+                obs.magisk_version.reset();
+            } else if (obs.runtime_state == RootRuntimeState::Absent ||
+                       obs.runtime_state == RootRuntimeState::Unknown) {
+                obs.magisk_version.reset();
+            }
+            if (obs.magisk_version.has_value() && obs.magisk_version->empty()) {
+                obs.magisk_version.reset();
             }
         }
     }
@@ -1313,17 +1320,17 @@ bool RootActivationController::start_enable(EnableRequest req) {
                              ? req.launch_pending(boot_id, req.tuple, cancel_, mark_checking_runtime)
                              : req.start_and_probe(boot_id, req.tuple, cancel_);
         if (cancel_.load(std::memory_order_acquire)) {
-            if (const auto ex = req.store->record_writer_exit(stock_cfg->instance_uuid, boot_id);
-                !ex.has_value()) {
-                finish_operation(ex.error().code, false, sanitize_error_detail(ex.error().code, false));
-                return;
-            }
             auto relock = req.mgr->acquire_lock(req.instance_id);
             if (!relock.has_value()) {
                 finish_operation(
-                    RootErrorCode::Busy,
+                    RootErrorCode::Timeout,
                     true,
-                    "Cancellation requested; waiting for instance to stop before recovery.");
+                    sanitize_error_detail(RootErrorCode::Timeout, true));
+                return;
+            }
+            if (const auto ex = req.store->record_writer_exit(stock_cfg->instance_uuid, boot_id);
+                !ex.has_value()) {
+                finish_operation(ex.error().code, false, sanitize_error_detail(ex.error().code, false));
                 return;
             }
             if (const auto rec = req.store->reconcile_after_crash(*relock, stock_cfg->instance_uuid);
@@ -1341,6 +1348,15 @@ bool RootActivationController::start_enable(EnableRequest req) {
                 post_insp->selected_mode == RootMode::Developer &&
                 post_insp->committed_generation.has_value()) {
                 finish_operation(RootErrorCode::None, false, "Developer root access is active.");
+                return;
+            }
+            // Acquire exclusive InstanceLock before mutating operation.json so we never race a live writer.
+            auto relock = req.mgr->acquire_lock(req.instance_id);
+            if (!relock.has_value()) {
+                finish_operation(
+                    RootErrorCode::Timeout,
+                    true,
+                    sanitize_error_detail(RootErrorCode::Timeout, true));
                 return;
             }
             if (const auto ex = req.store->record_writer_exit(stock_cfg->instance_uuid, boot_id);
@@ -1365,6 +1381,14 @@ bool RootActivationController::start_enable(EnableRequest req) {
             return;
         }
         if (!probe_res.has_value()) {
+            auto relock = req.mgr->acquire_lock(req.instance_id);
+            if (!relock.has_value()) {
+                finish_operation(
+                    RootErrorCode::Timeout,
+                    true,
+                    sanitize_error_detail(RootErrorCode::Timeout, true));
+                return;
+            }
             if (const auto ex = req.store->record_writer_exit(stock_cfg->instance_uuid, boot_id);
                 !ex.has_value()) {
                 std::fprintf(stderr, "[QivRoot] Warning: failed recording writer exit (%d).\n",
@@ -1380,6 +1404,14 @@ bool RootActivationController::start_enable(EnableRequest req) {
         set_progress(RootProgressStage::CheckingRuntime, "Checking root runtime...");
         const auto decision = evaluate_probe_transition(true, *probe_res, req.tuple.magisk_version);
         if (!decision.commit_allowed) {
+            auto relock = req.mgr->acquire_lock(req.instance_id);
+            if (!relock.has_value()) {
+                finish_operation(
+                    RootErrorCode::Timeout,
+                    true,
+                    sanitize_error_detail(RootErrorCode::Timeout, true));
+                return;
+            }
             if (const auto ex = req.store->record_writer_exit(stock_cfg->instance_uuid, boot_id);
                 !ex.has_value()) {
                 std::fprintf(stderr, "[QivRoot] Warning: failed recording writer exit (%d).\n",
