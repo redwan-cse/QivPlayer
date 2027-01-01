@@ -85,20 +85,34 @@ function Protect-OwnerOnlyAcl {
         [switch]$Recursive
     )
 
-    $icaclsArgs = @(
+    $dirArgs = @(
         $Path,
         '/inheritance:r',
         '/grant:r',
         'SYSTEM:(OI)(CI)F',
         "${OwnerIdentity}:(OI)(CI)F"
     )
-    if ($Recursive) {
-        $icaclsArgs += '/T'
+    $output = & icacls.exe @dirArgs 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls failed for directory '$Path' (exit=$LASTEXITCODE): $($output -join ' ')"
     }
 
-    $output = & icacls.exe @icaclsArgs 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "icacls failed for '$Path' (exit=$LASTEXITCODE): $($output -join ' ')"
+    if ($Recursive) {
+        # Apply explicit file-level ACEs without (OI)(CI) inheritance flags; icacls /T with (OI)(CI)
+        # leaves regular files with an empty DACL on NTFS (unreadable in both Windows and WSL2).
+        Get-ChildItem -LiteralPath $Path -File -Force | ForEach-Object {
+            $fileArgs = @(
+                $_.FullName,
+                '/inheritance:r',
+                '/grant:r',
+                'SYSTEM:F',
+                "${OwnerIdentity}:F"
+            )
+            $fOut = & icacls.exe @fileArgs 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                throw "icacls failed for file '$($_.FullName)' (exit=$LASTEXITCODE): $($fOut -join ' ')"
+            }
+        }
     }
 }
 

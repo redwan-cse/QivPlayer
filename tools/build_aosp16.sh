@@ -745,7 +745,14 @@ PYEOF
         --verified-boot "off"
     if [[ "${QIV_EXPORT_CLEAN_USERDATA:-0}" == "1" ]]; then
         echo "[QivPlayer AOSP Build] Exporting clean unbooted userdata.clean.ext4.img to ${STAGE_DIR}..."
-        bash "${REPO_ROOT}/tools/export_clean_userdata.sh" --aosp-out "${OUT_PROD}" "${STAGE_DIR}"
+        if [[ -f "${OUT_PROD}/userdata.img" ]]; then
+            bash "${REPO_ROOT}/tools/export_clean_userdata.sh" --aosp-out "${OUT_PROD}" "${STAGE_DIR}"
+        elif [[ -f "${STAGE_DIR}/userdata.ext4.img" ]]; then
+            SHIP_UD_TMP="$(mktemp -d /tmp/qiv_ship_ud_export_XXXXXX)"
+            cp -f "${STAGE_DIR}/userdata.ext4.img" "${SHIP_UD_TMP}/userdata.img"
+            bash "${REPO_ROOT}/tools/export_clean_userdata.sh" --aosp-out "${SHIP_UD_TMP}" "${STAGE_DIR}"
+            rm -rf "${SHIP_UD_TMP}"
+        fi
     fi
     echo "[QivPlayer AOSP Build] Shipping signing complete (label=${QIV_SIGNING_LABEL}). Staged artifacts:"
     ls -lh "${STAGE_DIR}"

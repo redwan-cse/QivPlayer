@@ -193,6 +193,24 @@ class ShippingPreflightTests(unittest.TestCase):
                 self.assertIn(stem, proc.stdout)
             self.assertTrue((out_dir / "apex_payload.pem").is_file(), "Missing apex_payload.pem")
             self.assertGreater((out_dir / "apex_payload.pem").stat().st_size, 0)
+            # Regression: generated keys must have valid file-level NTFS ACLs readable in both
+            # Windows and WSL2 (not empty DACLs from icacls /T with directory-only (OI)(CI) flags).
+            self.assertIn("BEGIN CERTIFICATE", (out_dir / "releasekey.x509.pem").read_text(encoding="ascii"))
+            wsl_path = subprocess.run(
+                ["wsl.exe", "-d", "Ubuntu", "--exec", "wslpath", "-u", str(out_dir / "releasekey.x509.pem").replace("\\", "/")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(wsl_path.returncode, 0, wsl_path.stderr)
+            wsl_read = subprocess.run(
+                ["wsl.exe", "-d", "Ubuntu", "--exec", "head", "-c", "27", wsl_path.stdout.strip()],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(wsl_read.returncode, 0, wsl_read.stderr)
+            self.assertIn("BEGIN CERTIFICATE", wsl_read.stdout)
 
 
 if __name__ == "__main__":
