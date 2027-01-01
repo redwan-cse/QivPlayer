@@ -387,4 +387,81 @@ TEST_CASE("PrivateAdbSupervisor starts isolated loopback server, generates key, 
     orphan_pub_cfg.key_home_dir = orphan_pub_dir;
     CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(orphan_pub_cfg).has_value());
     CHECK(read_all(orphan_pub_dir / L"adbkey.pub") == "KEEP_PUB");
+
+    // Pre-existing directory or junction at adbkey.pub without adbkey must fail closed before keygen.
+    const auto dir_pub_home = tmp.path / "dir_pub_home";
+    std::filesystem::create_directories(dir_pub_home / L"adbkey.pub");
+    qiv::app::PrivateAdbConfig dir_pub_cfg = cfg;
+    dir_pub_cfg.key_home_dir = dir_pub_home;
+    CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(dir_pub_cfg).has_value());
+    CHECK(std::filesystem::is_directory(dir_pub_home / L"adbkey.pub"));
+    CHECK_FALSE(std::filesystem::exists(dir_pub_home / L"adbkey"));
+
+    const auto junc_pub_home = tmp.path / "junc_pub_home";
+    const auto junc_pub_target = tmp.path / "junc_pub_target";
+    std::filesystem::create_directories(junc_pub_home);
+    std::filesystem::create_directories(junc_pub_target);
+    REQUIRE(create_dir_junction(junc_pub_home / L"adbkey.pub", junc_pub_target));
+    tmp.junctions.push_back(junc_pub_home / L"adbkey.pub");
+    qiv::app::PrivateAdbConfig junc_pub_cfg = cfg;
+    junc_pub_cfg.key_home_dir = junc_pub_home;
+    CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(junc_pub_cfg).has_value());
+    CHECK_FALSE(std::filesystem::exists(junc_pub_home / L"adbkey"));
+
+    // Early create() failure before server launch must NOT send kill-server to the target port.
+    auto live_sup_res = qiv::app::PrivateAdbSupervisor::create(cfg);
+    REQUIRE(live_sup_res.has_value());
+    auto live_sup = std::move(*live_sup_res);
+    qiv::app::PrivateAdbConfig blocked_same_port = orphan_pub_cfg;
+    blocked_same_port.server_port = live_sup->server_port();
+    CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(blocked_same_port).has_value());
+    const auto still_alive = live_sup->run_server_command(dev_args, 5000u);
+    REQUIRE(still_alive.has_value());
+    CHECK(still_alive->exit_code == 0);
+    CHECK(still_alive->stdout_text.find("List of devices attached") != std::string::npos);
+    live_sup->shutdown();
+}
+
+TEST_CASE("listener_table_confirms_pid enforces strict 127.0.0.1 loopback and expected PID",
+          "[private_adb][phase7b8]") {
+    using qiv::app::TcpListenerEntry;
+    using qiv::app::listener_table_confirms_pid;
+
+    const std::array<TcpListenerEntry, 0> empty{};
+    CHECK_FALSE(listener_table_confirms_pid(empty, 15049u, 1234u));
+
+    const std::array<TcpListenerEntry, 1> matching{{
+        {.local_addr_host_order = 0x7F000001u, .local_port = 15049u, .owning_pid = 1234u},
+    }};
+    CHECK(listener_table_confirms_pid(matching, 15049u, 1234u));
+    CHECK_FALSE(listener_table_confirms_pid(matching, 15050u, 1234u));
+    CHECK_FALSE(listener_table_confirms_pid(matching, 15049u, 9999u));
+    CHECK_FALSE(listener_table_confirms_pid(matching, 0u, 1234u));
+    CHECK_FALSE(listener_table_confirms_pid(matching, 15049u, 0u));
+
+    const std::array<TcpListenerEntry, 1> wildcard{{
+        {.local_addr_host_order = 0x00000000u, .local_port = 15049u, .owning_pid = 1234u},
+    }};
+    CHECK_FALSE(listener_table_confirms_pid(wildcard, 15049u, 1234u));
+
+    const std::array<TcpListenerEntry, 2> mixed{{
+        {.local_addr_host_order = 0x00000000u, .local_port = 15049u, .owning_pid = 9999u},
+        {.local_addr_host_order = 0x7F000001u, .local_port = 15049u, .owning_pid = 1234u},
+    }};
+    CHECK(listener_table_confirms_pid(mixed, 15049u, 1234u));
+}
+
+TEST_CASE("create_unique_private_adb_temp_dir creates distinct exclusive nonce directories",
+          "[private_adb][phase7b8]") {
+    TempDir tmp("qiv_priv_adb_tmpdir");
+    const auto d1 = qiv::app::create_unique_private_adb_temp_dir(tmp.path, L"qiv_test_adb");
+    const auto d2 = qiv::app::create_unique_private_adb_temp_dir(tmp.path, L"qiv_test_adb");
+    REQUIRE(d1.has_value());
+    REQUIRE(d2.has_value());
+    CHECK(*d1 != *d2);
+    CHECK(std::filesystem::is_directory(*d1));
+    CHECK(std::filesystem::is_directory(*d2));
+    CHECK(d1->filename().wstring().find(L"qiv_test_adb_") == 0u);
+    CHECK_FALSE(qiv::app::create_unique_private_adb_temp_dir({}, L"qiv_test_adb").has_value());
+    CHECK_FALSE(qiv::app::create_unique_private_adb_temp_dir(tmp.path, {}).has_value());
 }

@@ -32,6 +32,26 @@ struct PrivateAdbCommandResult {
     bool timed_out = false;
 };
 
+struct TcpListenerEntry {
+    uint32_t local_addr_host_order = 0u; // INADDR_LOOPBACK == 0x7F000001u
+    uint16_t local_port = 0u;
+    uint32_t owning_pid = 0u;
+};
+
+// Returns true iff an entry listens strictly on 127.0.0.1:`port` and is owned by `expected_pid`.
+// Rejects wildcard (0.0.0.0), non-loopback addresses, mismatched ports, and foreign PIDs.
+[[nodiscard]] bool listener_table_confirms_pid(
+    std::span<const TcpListenerEntry> listeners,
+    uint16_t port,
+    uint32_t expected_pid) noexcept;
+
+// Exclusively creates a new directory `<parent_dir>/<prefix>_<pid>_<random64hex>` using
+// BCryptGenRandom. Fails closed on collision or error without deleting pre-existing paths.
+[[nodiscard]] std::expected<std::filesystem::path, std::string>
+create_unique_private_adb_temp_dir(
+    const std::filesystem::path& parent_dir,
+    std::wstring_view prefix);
+
 // Builds a double-NUL-terminated Unicode environment block isolated to `key_home_dir` and
 // loopback `server_port`, stripping ADB_VENDOR_KEYS / ANDROID_SERIAL / ADB_SERVER_SOCKET and
 // replacing ANDROID_USER_HOME / USERPROFILE / ADB server overrides case-insensitively.

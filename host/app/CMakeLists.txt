@@ -42,6 +42,7 @@ target_link_libraries(qiv_app_core
     PRIVATE
         qiv_compile_options
         Bcrypt
+        Iphlpapi
         winhttp
         Ws2_32
 )

@@ -461,26 +461,26 @@ void AppTabBridge::start(
             // Dormant cleanly with zero CPU and zero error spam when host adb.exe is absent.
             return;
         }
-        const auto temp_dir =
-            std::filesystem::temp_directory_path(ec) /
-            (L"qiv_apptab_adb_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
-             std::to_wstring(reinterpret_cast<uintptr_t>(this)) + L"_" +
-             std::to_wstring(adb_port));
+        const auto temp_root = std::filesystem::temp_directory_path(ec);
         if (ec) {
+            return;
+        }
+        auto temp_res = create_unique_private_adb_temp_dir(temp_root, L"qiv_apptab_adb");
+        if (!temp_res.has_value()) {
             return;
         }
         PrivateAdbConfig cfg{};
         cfg.adb_exe = adb_exe;
-        cfg.key_home_dir = temp_dir;
+        cfg.key_home_dir = *temp_res;
         cfg.server_port = 0u;
         auto sup_res = PrivateAdbSupervisor::create(std::move(cfg));
         if (!sup_res.has_value()) {
-            // Fail closed: never fall back to global port 5037.
+            // Fail closed: remove only the directory exclusively created above; never fall back to port 5037.
             std::error_code rm_ec;
-            std::filesystem::remove_all(temp_dir, rm_ec);
+            std::filesystem::remove_all(*temp_res, rm_ec);
             return;
         }
-        owned_temp_dir_ = temp_dir;
+        owned_temp_dir_ = std::move(*temp_res);
         owned_supervisor_ = std::move(*sup_res);
         active_supervisor_ = owned_supervisor_.get();
         adb_exe_ = active_supervisor_->adb_exe();

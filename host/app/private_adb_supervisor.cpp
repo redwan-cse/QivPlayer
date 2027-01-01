@@ -4,6 +4,8 @@
 #include <WinSock2.h>
 #include <Windows.h>
 #include <WS2tcpip.h>
+#include <bcrypt.h>
+#include <iphlpapi.h>
 
 #include <algorithm>
 #include <array>
@@ -23,6 +25,9 @@ constexpr uint32_t kServerReadyPollMs = 25u;
 constexpr uint32_t kServerForceWaitMs = 500u;
 constexpr size_t kPipeChunkBytes = 4096u;
 constexpr int kEphemeralPortAttempts = 16;
+constexpr int kEphemeralServerLaunchRetries = 4;
+constexpr int kTcpTableMaxRetries = 4;
+constexpr uint32_t kIpv4LoopbackHostOrder = 0x7F000001u;
 
 struct ScopedWinHandle {
     HANDLE h = nullptr;
@@ -341,7 +346,74 @@ std::expected<uint16_t, std::string> reserve_ephemeral_loopback_port() {
     return std::unexpected("unable to reserve an isolated loopback TCP port for private ADB server");
 }
 
+std::expected<void, std::string> ensure_path_absent(
+    const std::filesystem::path& path,
+    std::string_view label) {
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return std::unexpected(
+            std::string(label) + " already exists inside key_home_dir; refusing to overwrite or bypass");
+    }
+    const DWORD err = GetLastError();
+    if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+        return std::unexpected(
+            "failed inspecting " + std::string(label) + " attributes inside key_home_dir");
+    }
+    return {};
+}
+
+bool is_loopback_port_owned_by_pid(uint16_t port, uint32_t expected_pid) noexcept {
+    if (port == 0u || expected_pid == 0u) {
+        return false;
+    }
+    DWORD size = 0u;
+    std::vector<std::byte> buf;
+    for (int attempt = 0; attempt < kTcpTableMaxRetries; ++attempt) {
+        const DWORD rc = GetExtendedTcpTable(
+            buf.empty() ? nullptr : buf.data(),
+            &size,
+            FALSE,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0u);
+        if (rc == ERROR_INSUFFICIENT_BUFFER && size > 0u) {
+            try {
+                buf.resize(size);
+            } catch (...) {
+                return false;
+            }
+            continue;
+        }
+        if (rc != NO_ERROR || buf.size() < sizeof(DWORD)) {
+            return false;
+        }
+        const auto* table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
+        const size_t avail_rows = (buf.size() - offsetof(MIB_TCPTABLE_OWNER_PID, table)) /
+                                  sizeof(MIB_TCPROW_OWNER_PID);
+        const size_t count = std::min<size_t>(table->dwNumEntries, avail_rows);
+        std::vector<TcpListenerEntry> entries;
+        try {
+            entries.reserve(count);
+            for (size_t i = 0u; i < count; ++i) {
+                const auto& row = table->table[i];
+                entries.push_back(TcpListenerEntry{
+                    .local_addr_host_order = ntohl(row.dwLocalAddr),
+                    .local_port = ntohs(static_cast<u_short>(row.dwLocalPort & 0xFFFFu)),
+                    .owning_pid = row.dwOwningPid,
+                });
+            }
+        } catch (...) {
+            return false;
+        }
+        return listener_table_confirms_pid(entries, port, expected_pid);
+    }
+    return false;
+}
+
 bool wait_for_loopback_server_ready(uint16_t port, HANDLE server_proc, uint32_t timeout_ms) {
+    const uint32_t expected_pid = GetProcessId(server_proc);
+    if (expected_pid == 0u) {
+        return false;
+    }
     ScopedWsa wsa;
     if (!wsa.ok) {
         return false;
@@ -356,10 +428,13 @@ bool wait_for_loopback_server_ready(uint16_t port, HANDLE server_proc, uint32_t 
         if (WaitForSingleObject(server_proc, 0u) != WAIT_TIMEOUT) {
             return false;
         }
-        ScopedSocket sock(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-        if (sock.s != INVALID_SOCKET &&
-            connect(sock.s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
-            return true;
+        if (is_loopback_port_owned_by_pid(port, expected_pid)) {
+            ScopedSocket sock(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+            if (sock.s != INVALID_SOCKET &&
+                connect(sock.s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                is_loopback_port_owned_by_pid(port, expected_pid)) {
+                return true;
+            }
         }
         if (WaitForSingleObject(server_proc, kServerReadyPollMs) != WAIT_TIMEOUT) {
             return false;
@@ -410,6 +485,56 @@ bool create_inheritable_write_pipe(ScopedWinHandle& rd_out, ScopedWinHandle& wr_
 }
 
 } // namespace
+
+bool listener_table_confirms_pid(
+    std::span<const TcpListenerEntry> listeners,
+    uint16_t port,
+    uint32_t expected_pid) noexcept {
+    if (port == 0u || expected_pid == 0u) {
+        return false;
+    }
+    for (const auto& entry : listeners) {
+        if (entry.local_addr_host_order == kIpv4LoopbackHostOrder &&
+            entry.local_port == port &&
+            entry.owning_pid == expected_pid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::expected<std::filesystem::path, std::string>
+create_unique_private_adb_temp_dir(
+    const std::filesystem::path& parent_dir,
+    std::wstring_view prefix) {
+    if (parent_dir.empty() || prefix.empty()) {
+        return std::unexpected("temp directory parent or prefix is empty");
+    }
+    uint64_t nonce = 0u;
+    const NTSTATUS status = BCryptGenRandom(
+        nullptr,
+        reinterpret_cast<PUCHAR>(&nonce),
+        static_cast<ULONG>(sizeof(nonce)),
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (!BCRYPT_SUCCESS(status)) {
+        return std::unexpected("BCryptGenRandom failed generating temp directory nonce");
+    }
+    static constexpr wchar_t kHexDigits[] = L"0123456789abcdef";
+    std::wstring hex_nonce(16u, L'0');
+    for (int i = 15; i >= 0; --i) {
+        hex_nonce[static_cast<size_t>(i)] = kHexDigits[nonce & 0xFu];
+        nonce >>= 4u;
+    }
+    std::filesystem::path cand =
+        parent_dir / (std::wstring(prefix) + L"_" + std::to_wstring(GetCurrentProcessId()) +
+                      L"_" + hex_nonce);
+    std::error_code ec;
+    const bool created = std::filesystem::create_directory(cand, ec);
+    if (ec || !created) {
+        return std::unexpected("failed exclusively creating private ADB temp directory");
+    }
+    return cand;
+}
 
 std::vector<wchar_t> build_isolated_adb_env_block(
     const std::filesystem::path& key_home_dir,
@@ -536,7 +661,8 @@ PrivateAdbSupervisor::create(PrivateAdbConfig cfg) {
         return std::unexpected(home_res.error());
     }
 
-    uint16_t port = cfg.server_port;
+    const uint16_t requested_port = cfg.server_port;
+    uint16_t port = requested_port;
     if (port == 0u) {
         auto port_res = reserve_ephemeral_loopback_port();
         if (!port_res.has_value()) {
@@ -567,8 +693,18 @@ PrivateAdbSupervisor::create(PrivateAdbConfig cfg) {
         job.h));
     job.h = nullptr;
 
+    // Refuse reparse .android directory before inspecting or generating keys.
+    const std::filesystem::path dot_android = sup->key_home_dir_ / L".android";
+    const DWORD dot_attrs = GetFileAttributesW(dot_android.c_str());
+    if (dot_attrs != INVALID_FILE_ATTRIBUTES &&
+        ((dot_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u ||
+         (dot_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u)) {
+        sup->shutdown();
+        return std::unexpected("refusing unsafe .android entry inside key_home_dir");
+    }
+
     // Ensure an isolated RSA keypair exists inside key_home_dir without touching %USERPROFILE%\.android
-    // and without ever overwriting an existing adbkey / adbkey.pub pair.
+    // and without ever overwriting or bypassing an existing adbkey / adbkey.pub entry.
     const std::filesystem::path existing_pub = sup->pubkey_path();
     if (!existing_pub.empty()) {
         const std::filesystem::path expected_priv = existing_pub.parent_path() / L"adbkey";
@@ -577,25 +713,21 @@ PrivateAdbSupervisor::create(PrivateAdbConfig cfg) {
             return std::unexpected("adbkey.pub exists without a regular non-reparse matching adbkey");
         }
     } else {
+        const std::filesystem::path pub_path = sup->key_home_dir_ / L"adbkey.pub";
+        const std::filesystem::path fallback_pub_path = dot_android / L"adbkey.pub";
         const std::filesystem::path key_path = sup->key_home_dir_ / L"adbkey";
-        if (GetFileAttributesW(key_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            sup->shutdown();
-            return std::unexpected("adbkey already exists without matching adbkey.pub; refusing to overwrite");
-        }
-        const DWORD key_err = GetLastError();
-        if (key_err != ERROR_FILE_NOT_FOUND && key_err != ERROR_PATH_NOT_FOUND) {
-            sup->shutdown();
-            return std::unexpected("failed inspecting adbkey path inside key_home_dir");
-        }
-        const std::filesystem::path fallback_key_path = sup->key_home_dir_ / L".android" / L"adbkey";
-        if (GetFileAttributesW(fallback_key_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            sup->shutdown();
-            return std::unexpected(".android\\adbkey already exists without matching adbkey.pub; refusing to overwrite");
-        }
-        const DWORD fb_err = GetLastError();
-        if (fb_err != ERROR_FILE_NOT_FOUND && fb_err != ERROR_PATH_NOT_FOUND) {
-            sup->shutdown();
-            return std::unexpected("failed inspecting .android\\adbkey path inside key_home_dir");
+        const std::filesystem::path fallback_key_path = dot_android / L"adbkey";
+
+        for (const auto& [path_ref, label] : std::array<std::pair<const std::filesystem::path&, std::string_view>, 4>{{
+                 {pub_path, "adbkey.pub"},
+                 {fallback_pub_path, ".android\\adbkey.pub"},
+                 {key_path, "adbkey"},
+                 {fallback_key_path, ".android\\adbkey"},
+             }}) {
+            if (auto absent = ensure_path_absent(path_ref, label); !absent.has_value()) {
+                sup->shutdown();
+                return std::unexpected(absent.error());
+            }
         }
         const std::wstring keygen_cmd =
             quote_win32_arg(sup->adb_exe_.wstring()) + L" keygen " + quote_win32_arg(key_path.wstring());
@@ -618,66 +750,109 @@ PrivateAdbSupervisor::create(PrivateAdbConfig cfg) {
     // Launch `adb -P <port> nodaemon server` directly inside the owner Job Object.
     // Omit -H and ANDROID_ADB_SERVER_ADDRESS here because Platform-Tools refuses to bind a local
     // listener when an explicit host is specified, and defaults to loopback-only (127.0.0.1).
-    const std::wstring server_cmd =
-        quote_win32_arg(sup->adb_exe_.wstring()) + L" -P " + std::to_wstring(port) + L" nodaemon server";
-    std::vector<wchar_t> cmd_mut(server_cmd.begin(), server_cmd.end());
-    cmd_mut.push_back(L'\0');
-    std::vector<wchar_t> server_env =
-        strip_env_var_from_block(sup->env_block_, L"ANDROID_ADB_SERVER_ADDRESS");
+    const int max_attempts = (requested_port == 0u) ? kEphemeralServerLaunchRetries : 1;
+    std::string last_err;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        if (attempt > 0) {
+            auto next_port = reserve_ephemeral_loopback_port();
+            if (!next_port.has_value()) {
+                last_err = next_port.error();
+                break;
+            }
+            port = *next_port;
+            sup->server_port_ = port;
+            sup->env_block_ = build_isolated_adb_env_block(sup->key_home_dir_, port, parent_env.view());
+        }
 
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = INVALID_HANDLE_VALUE;
-    si.hStdError = INVALID_HANDLE_VALUE;
-    si.hStdInput = INVALID_HANDLE_VALUE;
+        const std::wstring server_cmd =
+            quote_win32_arg(sup->adb_exe_.wstring()) + L" -P " + std::to_wstring(port) + L" nodaemon server";
+        std::vector<wchar_t> cmd_mut(server_cmd.begin(), server_cmd.end());
+        cmd_mut.push_back(L'\0');
+        std::vector<wchar_t> server_env =
+            strip_env_var_from_block(sup->env_block_, L"ANDROID_ADB_SERVER_ADDRESS");
 
-    PROCESS_INFORMATION pi{};
-    const DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
-    if (CreateProcessW(
-            sup->adb_exe_.c_str(),
-            cmd_mut.data(),
-            nullptr,
-            nullptr,
-            FALSE,
-            flags,
-            server_env.data(),
-            nullptr,
-            &si,
-            &pi) == FALSE) {
-        sup->shutdown();
-        return std::unexpected("CreateProcessW failed starting private ADB server");
-    }
-    ScopedWinHandle proc(pi.hProcess);
-    ScopedWinHandle thread(pi.hThread);
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = INVALID_HANDLE_VALUE;
+        si.hStdError = INVALID_HANDLE_VALUE;
+        si.hStdInput = INVALID_HANDLE_VALUE;
 
-    bool assigned = false;
-    {
-        std::lock_guard lock(sup->job_mu_);
-        if (sup->job_handle_ != nullptr) {
-            assigned = (AssignProcessToJobObject(static_cast<HANDLE>(sup->job_handle_), proc.h) != FALSE);
-            if (assigned) {
-                sup->server_proc_handle_ = proc.h;
-                proc.h = nullptr;
+        PROCESS_INFORMATION pi{};
+        const DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+        if (CreateProcessW(
+                sup->adb_exe_.c_str(),
+                cmd_mut.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                flags,
+                server_env.data(),
+                nullptr,
+                &si,
+                &pi) == FALSE) {
+            last_err = "CreateProcessW failed starting private ADB server";
+            break;
+        }
+        ScopedWinHandle proc(pi.hProcess);
+        ScopedWinHandle thread(pi.hThread);
+
+        bool assigned = false;
+        {
+            std::lock_guard lock(sup->job_mu_);
+            if (sup->job_handle_ != nullptr) {
+                assigned = (AssignProcessToJobObject(static_cast<HANDLE>(sup->job_handle_), proc.h) != FALSE);
+                if (assigned) {
+                    sup->server_proc_handle_ = proc.h;
+                    proc.h = nullptr;
+                }
             }
         }
-    }
-    if (!assigned || ResumeThread(thread.h) == static_cast<DWORD>(-1)) {
-        sup->shutdown();
-        return std::unexpected("failed assigning or resuming private ADB server inside Job Object");
-    }
+        if (!assigned || ResumeThread(thread.h) == static_cast<DWORD>(-1)) {
+            HANDLE cleanup_proc = nullptr;
+            {
+                std::lock_guard lock(sup->job_mu_);
+                cleanup_proc = static_cast<HANDLE>(sup->server_proc_handle_);
+                sup->server_proc_handle_ = nullptr;
+            }
+            if (cleanup_proc != nullptr) {
+                (void)TerminateProcess(cleanup_proc, 0u);
+                (void)WaitForSingleObject(cleanup_proc, kServerForceWaitMs);
+                CloseHandle(cleanup_proc);
+            }
+            last_err = "failed assigning or resuming private ADB server inside Job Object";
+            break;
+        }
 
-    HANDLE server_handle = nullptr;
-    {
-        std::lock_guard lock(sup->job_mu_);
-        server_handle = static_cast<HANDLE>(sup->server_proc_handle_);
+        HANDLE server_handle = nullptr;
+        {
+            std::lock_guard lock(sup->job_mu_);
+            server_handle = static_cast<HANDLE>(sup->server_proc_handle_);
+        }
+        if (wait_for_loopback_server_ready(port, server_handle, sup->default_timeout_ms_)) {
+            return sup;
+        }
+
+        // Terminate our own failed server handle directly (never send kill-server to a foreign listener).
+        HANDLE failed_proc = nullptr;
+        {
+            std::lock_guard lock(sup->job_mu_);
+            failed_proc = static_cast<HANDLE>(sup->server_proc_handle_);
+            sup->server_proc_handle_ = nullptr;
+        }
+        if (failed_proc != nullptr) {
+            if (WaitForSingleObject(failed_proc, 0u) == WAIT_TIMEOUT) {
+                (void)TerminateProcess(failed_proc, 0u);
+                (void)WaitForSingleObject(failed_proc, kServerForceWaitMs);
+            }
+            CloseHandle(failed_proc);
+        }
+        last_err =
+            "private ADB server did not begin listening on 127.0.0.1:" + std::to_string(port) +
+            " under expected PID ownership";
     }
-    if (!wait_for_loopback_server_ready(port, server_handle, sup->default_timeout_ms_)) {
-        sup->shutdown();
-        return std::unexpected(
-            "private ADB server did not begin listening on 127.0.0.1:" + std::to_string(port));
-    }
-    return sup;
+    sup->shutdown();
+    return std::unexpected(last_err);
 }
 
 std::filesystem::path PrivateAdbSupervisor::pubkey_path() const {
@@ -854,22 +1029,29 @@ void PrivateAdbSupervisor::shutdown() noexcept {
     if (shut_down_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    try {
-        static constexpr std::array<std::wstring_view, 1> kKillArgs{L"kill-server"};
-        auto cmd_res = build_private_adb_cmdline(adb_exe_, server_port_, 0u, kKillArgs);
-        if (cmd_res.has_value()) {
-            auto kill_res = execute_adb_cmdline(
-                *cmd_res, env_block_, kShutdownKillTimeoutMs, 4096u, nullptr, true);
-            if (!kill_res.has_value()) {
-                // Fall through to hard termination and Job Object close below.
-                kill_res.error().clear();
-            }
-        }
-    } catch (...) {
-        // Allocation failure during teardown; force-terminate server handle and close Job Object below.
+    bool server_launched = false;
+    {
         std::lock_guard lock(job_mu_);
-        if (server_proc_handle_ != nullptr) {
-            (void)TerminateProcess(static_cast<HANDLE>(server_proc_handle_), 0u);
+        server_launched = (server_proc_handle_ != nullptr);
+    }
+    if (server_launched) {
+        try {
+            static constexpr std::array<std::wstring_view, 1> kKillArgs{L"kill-server"};
+            auto cmd_res = build_private_adb_cmdline(adb_exe_, server_port_, 0u, kKillArgs);
+            if (cmd_res.has_value()) {
+                auto kill_res = execute_adb_cmdline(
+                    *cmd_res, env_block_, kShutdownKillTimeoutMs, 4096u, nullptr, true);
+                if (!kill_res.has_value()) {
+                    // Fall through to hard termination and Job Object close below.
+                    kill_res.error().clear();
+                }
+            }
+        } catch (...) {
+            // Allocation failure during teardown; force-terminate server handle and close Job Object below.
+            std::lock_guard lock(job_mu_);
+            if (server_proc_handle_ != nullptr) {
+                (void)TerminateProcess(static_cast<HANDLE>(server_proc_handle_), 0u);
+            }
         }
     }
     HANDLE server_proc = nullptr;

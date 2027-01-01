@@ -1993,10 +1993,19 @@ int main(int argc, char** argv) {
                             adb_home = worker_mgr.instance_dir(out.active_instance->id) / "adb_home";
                         } else {
                             std::error_code tmp_ec;
-                            out.direct_adb_temp_dir =
-                                std::filesystem::temp_directory_path(tmp_ec) /
-                                (L"qiv_direct_adb_" + std::to_wstring(GetCurrentProcessId()));
-                            adb_home = tmp_ec ? std::filesystem::path{} : out.direct_adb_temp_dir;
+                            const auto temp_root = std::filesystem::temp_directory_path(tmp_ec);
+                            if (!tmp_ec) {
+                                auto temp_res = qiv::app::create_unique_private_adb_temp_dir(
+                                    temp_root, L"qiv_direct_adb");
+                                if (temp_res.has_value()) {
+                                    out.direct_adb_temp_dir = std::move(*temp_res);
+                                    adb_home = out.direct_adb_temp_dir;
+                                } else {
+                                    std::fprintf(stderr,
+                                                 "[QivADB] Warning: private temp dir unavailable (%s)\n",
+                                                 temp_res.error().c_str());
+                                }
+                            }
                         }
                         if (!adb_home.empty()) {
                             qiv::app::PrivateAdbConfig adb_cfg{};
@@ -2007,6 +2016,11 @@ int main(int argc, char** argv) {
                             if (sup_res.has_value()) {
                                 out.adb_supervisor = std::move(*sup_res);
                             } else {
+                                if (!out.direct_adb_temp_dir.empty()) {
+                                    std::error_code rm_ec;
+                                    std::filesystem::remove_all(out.direct_adb_temp_dir, rm_ec);
+                                    out.direct_adb_temp_dir.clear();
+                                }
                                 std::fprintf(stderr,
                                              "[QivADB] Warning: private ADB supervisor unavailable (%s)\n",
                                              sup_res.error().c_str());
@@ -2462,6 +2476,7 @@ int main(int argc, char** argv) {
         devices = std::move(res.devices);
         adb_supervisor = std::move(res.adb_supervisor);
         direct_adb_temp_dir = std::move(res.direct_adb_temp_dir);
+        res.direct_adb_temp_dir.clear();
         main_vm_dev_guard.vm = vm.get();
         main_vm_dev_guard.devices = devices.get();
 
