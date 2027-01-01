@@ -4,6 +4,7 @@
 #include "app/instance_manager.hpp"
 #include "app/root_status_contract.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -114,6 +115,12 @@ public:
         const InstanceLock& lock,
         std::string_view instance_uuid);
 
+    // Switches a clean workspace back to Stock mode without deleting developer generations,
+    // preserving last_committed_generation and incrementing epoch so begin_reopen() can restore it.
+    [[nodiscard]] std::expected<RootWorkspaceInspection, RootWorkspaceError> switch_to_stock(
+        const InstanceLock& lock,
+        std::string_view instance_uuid);
+
     [[nodiscard]] std::expected<RootBootPair, RootWorkspaceError> select_stock_offline(
         const InstanceManager& mgr,
         std::string_view instance_id,
@@ -142,7 +149,8 @@ private:
 
 [[nodiscard]] std::expected<uint64_t, std::string> read_guest_monotonic_ms(
     const PrivateAdbSupervisor& adb,
-    std::string_view serial);
+    std::string_view serial,
+    const std::atomic<bool>* cancel = nullptr);
 
 [[nodiscard]] std::expected<void, RootWorkspaceError> publish_readonly_status_snapshot(
     const PrivateAdbSupervisor& adb,

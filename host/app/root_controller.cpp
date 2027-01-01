@@ -154,6 +154,70 @@ std::expected<std::string, std::string> sha256_buffer_hex(std::span<const uint8_
     return digest_to_hex(digest);
 }
 
+std::expected<std::string, std::string> sha256_regular_file_hex(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return std::unexpected("empty file path for SHA-256");
+    }
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return std::unexpected("file path could not be accessed");
+    }
+    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+        return std::unexpected("file rejected as directory or reparse point");
+    }
+    UniqueHandle h(CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr));
+    if (!h.valid()) {
+        return std::unexpected("failed opening file for SHA-256");
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileInformationByHandle(h.value, &info) == FALSE ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+        return std::unexpected("file handle rejected as directory or reparse point");
+    }
+    LARGE_INTEGER sz{};
+    if (GetFileSizeEx(h.value, &sz) == FALSE || sz.QuadPart <= 0) {
+        return std::unexpected("file size invalid or empty");
+    }
+    BCryptAlgGuard alg;
+    if (BCryptOpenAlgorithmProvider(&alg.h, BCRYPT_SHA256_ALGORITHM, nullptr, 0u) != 0) {
+        return std::unexpected("BCryptOpenAlgorithmProvider failed");
+    }
+    BCryptHashGuard hash;
+    if (BCryptCreateHash(alg.h, &hash.h, nullptr, 0u, nullptr, 0u, 0u) != 0) {
+        return std::unexpected("BCryptCreateHash failed");
+    }
+    std::vector<uint8_t> buf(kHashChunkBytes);
+    uint64_t remaining = static_cast<uint64_t>(sz.QuadPart);
+    while (remaining > 0u) {
+        const auto to_read = static_cast<DWORD>(std::min<uint64_t>(remaining, buf.size()));
+        DWORD got = 0u;
+        if (ReadFile(h.value, buf.data(), to_read, &got, nullptr) == FALSE || got == 0u) {
+            return std::unexpected("truncated read during file SHA-256");
+        }
+        if (BCryptHashData(hash.h, buf.data(), got, 0u) != 0) {
+            return std::unexpected("BCryptHashData failed");
+        }
+        remaining -= static_cast<uint64_t>(got);
+    }
+    uint8_t probe = 0u;
+    DWORD probe_got = 0u;
+    if (ReadFile(h.value, &probe, 1u, &probe_got, nullptr) == FALSE || probe_got != 0u) {
+        return std::unexpected("file size changed during SHA-256 verification");
+    }
+    std::array<uint8_t, 32> digest{};
+    if (BCryptFinishHash(hash.h, digest.data(), static_cast<ULONG>(digest.size()), 0u) != 0) {
+        return std::unexpected("BCryptFinishHash failed");
+    }
+    return digest_to_hex(digest);
+}
+
 std::expected<std::string, std::string> sha256_overlapped_handle_hex(HANDLE handle, uint64_t expected_size) {
     if (handle == nullptr || handle == INVALID_HANDLE_VALUE) {
         return std::unexpected("invalid file handle for SHA-256");
@@ -471,25 +535,6 @@ std::optional<uint64_t> parse_strict_version_code(std::string_view raw) noexcept
     return val;
 }
 
-bool is_safe_guest_apk_path(std::string_view p) noexcept {
-    if (!p.starts_with("/data/app/") || !p.ends_with(".apk") ||
-        p.size() > 256u ||
-        p.find("..") != std::string_view::npos ||
-        p.find("//") != std::string_view::npos) {
-        return false;
-    }
-    for (const char ch : p) {
-        const bool ok = (ch >= 'A' && ch <= 'Z') ||
-                        (ch >= 'a' && ch <= 'z') ||
-                        (ch >= '0' && ch <= '9') ||
-                        ch == '.' || ch == '_' || ch == '/' || ch == '=' || ch == '-';
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
-}
-
 std::wstring ascii_to_wide_safe(std::string_view sv) {
     std::wstring out;
     out.reserve(sv.size());
@@ -588,10 +633,37 @@ RootProbeTransitionDecision evaluate_probe_transition(
     return out;
 }
 
+bool is_safe_guest_apk_path(std::string_view path) noexcept {
+    if (!path.starts_with("/data/app/") || !path.ends_with(".apk") ||
+        path.size() > 256u ||
+        path.find("..") != std::string_view::npos ||
+        path.find("//") != std::string_view::npos) {
+        return false;
+    }
+    for (const char ch : path) {
+        const bool ok = (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= 'a' && ch <= 'z') ||
+                        (ch >= '0' && ch <= '9') ||
+                        ch == '.' || ch == '_' || ch == '/' || ch == '=' || ch == '-' ||
+                        ch == '~';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::expected<RootProbeObservation, std::string> probe_developer_guest_health(
     const PrivateAdbSupervisor& adb,
     std::string_view serial,
-    const RootTupleEntry& expected_tuple) {
+    const RootTupleEntry& expected_tuple,
+    const std::atomic<bool>* cancel) {
+    auto is_cancelled = [cancel]() noexcept -> bool {
+        return cancel != nullptr && cancel->load(std::memory_order_acquire);
+    };
+    if (is_cancelled()) {
+        return std::unexpected("cancelled");
+    }
     auto port_res = parse_loopback_serial_port(serial);
     if (!port_res.has_value()) {
         return std::unexpected(port_res.error());
@@ -614,14 +686,20 @@ std::expected<RootProbeObservation, std::string> probe_developer_guest_health(
         static constexpr std::array<std::wstring_view, 3> kFallbackCmd = {
             L"shell", L"/debug_ramdisk/magisk", L"-V",
         };
-        auto res = adb.run_for_device(port, kPrimaryCmd, kProbeTimeoutMs, kMaxProbeOutputBytes);
+        auto res = adb.run_for_device(port, kPrimaryCmd, kProbeTimeoutMs, kMaxProbeOutputBytes, cancel);
+        if (is_cancelled()) {
+            return std::unexpected("cancelled");
+        }
         if (!res.has_value() || res->timed_out) {
             obs.runtime_state = RootRuntimeState::Unknown;
         } else {
             bool fallback_indeterminate = false;
             auto parsed = (res->exit_code == 0) ? parse_strict_version_code(res->stdout_text) : std::nullopt;
             if (!parsed.has_value() && (res->exit_code != 0 || trim_ascii_ws(res->stdout_text).empty())) {
-                auto fb = adb.run_for_device(port, kFallbackCmd, kProbeTimeoutMs, kMaxProbeOutputBytes);
+                auto fb = adb.run_for_device(port, kFallbackCmd, kProbeTimeoutMs, kMaxProbeOutputBytes, cancel);
+                if (is_cancelled()) {
+                    return std::unexpected("cancelled");
+                }
                 if (!fb.has_value() || fb->timed_out) {
                     obs.runtime_state = RootRuntimeState::Unknown;
                     fallback_indeterminate = true;
@@ -649,6 +727,10 @@ std::expected<RootProbeObservation, std::string> probe_developer_guest_health(
         }
     }
 
+    if (is_cancelled()) {
+        return std::unexpected("cancelled");
+    }
+
     // 2. Unprivileged package identity check (`pm path --user 0 com.topjohnwu.magisk` + APK verification).
     {
         static constexpr std::array<std::wstring_view, 5> kPmPathCmd = {
@@ -658,7 +740,10 @@ std::expected<RootProbeObservation, std::string> probe_developer_guest_health(
             kPmPathCmd[0], kPmPathCmd[1], kPmPathCmd[2],
             kPmPathCmd[3], kPmPathCmd[4], L"com.topjohnwu.magisk",
         };
-        auto pm_res = adb.run_for_device(port, pm_args, kProbeTimeoutMs, kMaxProbeOutputBytes);
+        auto pm_res = adb.run_for_device(port, pm_args, kProbeTimeoutMs, kMaxProbeOutputBytes, cancel);
+        if (is_cancelled()) {
+            return std::unexpected("cancelled");
+        }
         if (!pm_res.has_value() || pm_res->timed_out) {
             obs.manager_state = RootManagerState::Unknown;
         } else {
@@ -690,7 +775,10 @@ std::expected<RootProbeObservation, std::string> probe_developer_guest_health(
                             L"pull", guest_apk_w, local_apk_w,
                         };
                         auto pull_res = adb.run_for_device(
-                            port, pull_args, 30000u, kMaxProbeOutputBytes);
+                            port, pull_args, 30000u, kMaxProbeOutputBytes, cancel);
+                        if (is_cancelled()) {
+                            return std::unexpected("cancelled");
+                        }
                         if (!pull_res.has_value() || pull_res->timed_out || pull_res->exit_code != 0) {
                             obs.manager_state = RootManagerState::Unknown;
                         } else if (auto v = verify_magisk_apk_against_tuple(local_apk, expected_tuple, true);
@@ -705,8 +793,12 @@ std::expected<RootProbeObservation, std::string> probe_developer_guest_health(
         }
     }
 
+    if (is_cancelled()) {
+        return std::unexpected("cancelled");
+    }
+
     // 3. Read guest monotonic uptime ms.
-    auto uptime_res = read_guest_monotonic_ms(adb, serial);
+    auto uptime_res = read_guest_monotonic_ms(adb, serial, cancel);
     if (!uptime_res.has_value()) {
         return std::unexpected(uptime_res.error());
     }
@@ -849,30 +941,51 @@ RootActivationController::~RootActivationController() noexcept {
     join();
 }
 
-bool RootActivationController::try_begin_operation(
+bool RootActivationController::try_launch_operation(
     RootProgressStage initial_stage,
-    std::string detail) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (status_.in_progress) {
+    std::string detail,
+    std::function<void()> task) {
+    if (!task) {
         return false;
     }
-    if (worker_.joinable()) {
-        try {
-            worker_.join();
-        } catch (...) {
+    std::thread prev_worker;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (status_.in_progress) {
             return false;
         }
+        if (worker_.joinable()) {
+            prev_worker = std::move(worker_);
+        }
+        cancel_.store(false, std::memory_order_release);
+        status_ = RootControllerStatus{
+            .in_progress = true,
+            .retryable = false,
+            .stage = initial_stage,
+            .error_code = RootErrorCode::None,
+            .bytes_done = 0u,
+            .bytes_total = 0u,
+            .detail = std::move(detail),
+        };
     }
-    cancel_.store(false, std::memory_order_release);
-    status_ = RootControllerStatus{
-        .in_progress = true,
-        .retryable = false,
-        .stage = initial_stage,
-        .error_code = RootErrorCode::None,
-        .bytes_done = 0u,
-        .bytes_total = 0u,
-        .detail = std::move(detail),
-    };
+    if (prev_worker.joinable()) {
+        try {
+            prev_worker.join();
+        } catch (...) {
+            std::fprintf(stderr, "[QivRoot] Warning: prior worker thread join threw.\n");
+        }
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    try {
+        worker_ = std::thread(std::move(task));
+    } catch (...) {
+        status_.in_progress = false;
+        status_.stage = RootProgressStage::Idle;
+        status_.error_code = RootErrorCode::Busy;
+        status_.retryable = true;
+        status_.detail = "Unable to start background root operation.";
+        return false;
+    }
     return true;
 }
 
@@ -927,13 +1040,10 @@ RootControllerStatus RootActivationController::status() const {
 }
 
 bool RootActivationController::start_enable(EnableRequest req) {
-    if (!try_begin_operation(
-            RootProgressStage::CheckingCompatibility,
-            "Checking compatibility...")) {
-        return false;
-    }
-
-    worker_ = std::thread([this, req = std::move(req)]() mutable {
+    return try_launch_operation(
+        RootProgressStage::CheckingCompatibility,
+        "Checking compatibility...",
+        [this, req = std::move(req)]() mutable {
         if (req.store == nullptr || req.mgr == nullptr || !is_valid_instance_id(req.instance_id) ||
             !validate_tuple_for_enable(req.tuple)) {
             finish_operation(
@@ -1095,6 +1205,15 @@ bool RootActivationController::start_enable(EnableRequest req) {
                 ? template_ud
                 : (req.stock_stage_dir / "userdata.ext4.img");
 
+        auto tpl_sha = sha256_regular_file_hex(effective_template_ud);
+        if (!tpl_sha.has_value() || !constant_time_eq(*tpl_sha, req.tuple.userdata_template_sha256)) {
+            finish_operation(
+                RootErrorCode::Incompatible,
+                false,
+                "Userdata template failed integrity verification.");
+            return;
+        }
+
         auto beg = req.store->begin_enable(
             *lock_res, *req.mgr, req.instance_id, *derived_res, effective_template_ud, hashes, boot_id);
         if (!beg.has_value()) {
@@ -1183,17 +1302,13 @@ bool RootActivationController::start_enable(EnableRequest req) {
         }
         finish_operation(RootErrorCode::None, false, "Developer root access is active.");
     });
-    return true;
 }
 
 bool RootActivationController::start_return_to_stock(ReturnToStockRequest req) {
-    if (!try_begin_operation(
-            RootProgressStage::ReturningToStock,
-            "Returning to Stock mode...")) {
-        return false;
-    }
-
-    worker_ = std::thread([this, req = std::move(req)]() mutable {
+    return try_launch_operation(
+        RootProgressStage::ReturningToStock,
+        "Returning to Stock mode...",
+        [this, req = std::move(req)]() mutable {
         if (req.store == nullptr || req.mgr == nullptr || !is_valid_instance_id(req.instance_id)) {
             finish_operation(
                 RootErrorCode::Incompatible,
@@ -1233,27 +1348,40 @@ bool RootActivationController::start_return_to_stock(ReturnToStockRequest req) {
                 sanitize_error_detail(RootErrorCode::StockMissing, false));
             return;
         }
-        if (const auto rec = req.store->reconcile_after_crash(*lock_res, cfg->instance_uuid);
-            !rec.has_value()) {
+        const auto insp = req.store->inspect(cfg->instance_uuid);
+        if (!insp.has_value()) {
             finish_operation(
-                rec.error().code,
+                insp.error().code,
                 false,
-                sanitize_error_detail(rec.error().code, false));
+                sanitize_error_detail(insp.error().code, false));
             return;
+        }
+        if (insp->journal_corrupt || insp->pointer_ambiguous) {
+            finish_operation(
+                RootErrorCode::None,
+                false,
+                "Stock recovery verified. Corrupt developer metadata was preserved.");
+            return;
+        }
+        if (insp->has_developer_dir) {
+            const auto sw = req.store->switch_to_stock(*lock_res, cfg->instance_uuid);
+            if (!sw.has_value()) {
+                finish_operation(
+                    sw.error().code,
+                    false,
+                    sanitize_error_detail(sw.error().code, false));
+                return;
+            }
         }
         finish_operation(RootErrorCode::None, false, "Stock mode verified and ready.");
     });
-    return true;
 }
 
 bool RootActivationController::start_remove_workspace(RemoveWorkspaceRequest req) {
-    if (!try_begin_operation(
-            RootProgressStage::RemovingWorkspace,
-            "Removing developer workspace...")) {
-        return false;
-    }
-
-    worker_ = std::thread([this, req = std::move(req)]() mutable {
+    return try_launch_operation(
+        RootProgressStage::RemovingWorkspace,
+        "Removing developer workspace...",
+        [this, req = std::move(req)]() mutable {
         if (req.store == nullptr || req.mgr == nullptr || !is_valid_instance_id(req.instance_id)) {
             finish_operation(
                 RootErrorCode::Incompatible,
@@ -1278,7 +1406,6 @@ bool RootActivationController::start_remove_workspace(RemoveWorkspaceRequest req
         }
         finish_operation(RootErrorCode::None, false, "Developer workspace removed. Stock instance unchanged.");
     });
-    return true;
 }
 
 } // namespace qiv::app

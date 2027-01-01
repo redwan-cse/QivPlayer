@@ -1570,6 +1570,88 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::r
     return refreshed->insp;
 }
 
+std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::switch_to_stock(
+    const InstanceLock& lock,
+    std::string_view instance_uuid) {
+    if (!lock.valid()) {
+        return std::unexpected(make_err(RootErrorCode::Busy, "exclusive InstanceLock required"));
+    }
+    std::lock_guard<std::mutex> guard(op_mu_);
+    if (!is_valid_instance_uuid(instance_uuid)) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance UUID"));
+    }
+    if (!lock_matches_uuid(lock, instance_uuid)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Busy, "InstanceLock does not match target instance UUID"));
+    }
+    auto loaded = load_workspace_state(developer_root_, instance_uuid);
+    if (!loaded.has_value()) {
+        return std::unexpected(loaded.error());
+    }
+    if (!loaded->insp.has_developer_dir) {
+        return loaded->insp;
+    }
+    if (loaded->insp.journal_corrupt || loaded->insp.pointer_ambiguous) {
+        return std::unexpected(make_err(
+            RootErrorCode::AmbiguousPair,
+            "developer workspace ambiguous; preserve files and use offline stock recovery"));
+    }
+
+    auto next_epoch = allocate_next_generation(
+        developer_root_, instance_uuid, loaded->insp.epoch, loaded->state_rec);
+    if (!next_epoch.has_value()) {
+        return std::unexpected(next_epoch.error());
+    }
+
+    uint64_t preserved_last_committed = 0u;
+    if (loaded->state_rec.has_value()) {
+        preserved_last_committed = std::max(
+            loaded->state_rec->last_committed_generation,
+            loaded->state_rec->selected_mode == RootMode::Developer
+                ? loaded->state_rec->generation
+                : 0u);
+    }
+
+    const auto ws_dir = ws_dir_for(developer_root_, instance_uuid);
+    const auto state_path = ws_dir / kStateFile;
+    RootStateRecord next_state{};
+    next_state.schema = kRootStatusSchemaVersion;
+    next_state.instance_uuid = std::string(instance_uuid);
+    next_state.selected_mode = RootMode::Stock;
+    next_state.generation = 0u;
+    next_state.last_committed_generation = preserved_last_committed;
+    next_state.epoch = *next_epoch;
+    next_state.ambiguous = false;
+
+    auto state_json = serialize_root_state_json(next_state);
+    if (!state_json.has_value()) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, state_json.error()));
+    }
+    if (auto w = write_file_durable_atomic(developer_root_, state_path, *state_json); !w.has_value()) {
+        return std::unexpected(w.error());
+    }
+
+    if (loaded->op_rec.has_value()) {
+        const auto op_path = ws_dir / kOperationFile;
+        if (auto r = check_no_reparse_if_exists(op_path, false, true); !r.has_value()) {
+            return std::unexpected(r.error());
+        }
+        std::error_code ec;
+        std::filesystem::remove(op_path, ec);
+        if (ec) {
+            return std::unexpected(make_err(
+                RootErrorCode::Incompatible,
+                "failed clearing stale operation.json while switching to Stock"));
+        }
+    }
+
+    auto refreshed = load_workspace_state(developer_root_, instance_uuid);
+    if (!refreshed.has_value()) {
+        return std::unexpected(refreshed.error());
+    }
+    return refreshed->insp;
+}
+
 std::expected<RootBootPair, RootWorkspaceError> RootWorkspaceStore::select_stock_offline(
     const InstanceManager& mgr,
     std::string_view instance_id,
@@ -1915,7 +1997,11 @@ std::expected<std::string, RootWorkspaceError> build_readonly_status_push_payloa
 
 std::expected<uint64_t, std::string> read_guest_monotonic_ms(
     const PrivateAdbSupervisor& adb,
-    std::string_view serial) {
+    std::string_view serial,
+    const std::atomic<bool>* cancel) {
+    if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+        return std::unexpected("cancelled");
+    }
     auto port = parse_strict_loopback_serial(serial);
     if (!port.has_value()) {
         return std::unexpected(port.error().message);
@@ -1923,7 +2009,7 @@ std::expected<uint64_t, std::string> read_guest_monotonic_ms(
     static constexpr std::array<std::wstring_view, 3> kArgs = {
         L"shell", L"cat", L"/proc/uptime",
     };
-    auto res = adb.run_for_device(*port, kArgs, kStatusAdbTimeoutMs, kUptimeAdbMaxOutputBytes);
+    auto res = adb.run_for_device(*port, kArgs, kStatusAdbTimeoutMs, kUptimeAdbMaxOutputBytes, cancel);
     if (!res.has_value()) {
         return std::unexpected("failed executing guest uptime read: " + res.error());
     }

@@ -68,12 +68,17 @@ struct VerifiedManagedBootArtifacts {
     const RootProbeObservation& obs,
     std::string_view expected_magisk_version) noexcept;
 
+// Validates a guest APK path reported by `pm path --user 0 com.topjohnwu.magisk`
+// (including Android 11-16 `/data/app/~~<b64>==/<pkg>-<b64>==/base.apk` paths).
+[[nodiscard]] bool is_safe_guest_apk_path(std::string_view path) noexcept;
+
 // Unprivileged guest health probe over PrivateAdbSupervisor (strict 127.0.0.1:<port>).
 // Never invokes `su` or `adb root`.
 [[nodiscard]] std::expected<RootProbeObservation, std::string> probe_developer_guest_health(
     const PrivateAdbSupervisor& adb,
     std::string_view serial,
-    const RootTupleEntry& expected_tuple);
+    const RootTupleEntry& expected_tuple,
+    const std::atomic<bool>* cancel = nullptr);
 
 // Opens and verifies every boot artifact strictly once, returning pathless in-memory
 // bzImage/ramdisk buffers and adopted QivBlkDevice handles (zero verify-to-boot TOCTOU).
@@ -170,7 +175,10 @@ public:
     [[nodiscard]] RootControllerStatus status() const;
 
 private:
-    bool try_begin_operation(RootProgressStage initial_stage, std::string detail);
+    bool try_launch_operation(
+        RootProgressStage initial_stage,
+        std::string detail,
+        std::function<void()> task);
     void set_progress(
         RootProgressStage stage,
         std::string detail,

@@ -1952,7 +1952,8 @@ int main(int argc, char** argv) {
                         out.launch_instance_cfg = std::move(launch_cfg);
 
                         if (!verified_artifacts.has_value() && active_gms.empty() &&
-                            hopts.blk_disks.empty()) {
+                            hopts.blk_disks.empty() &&
+                            opts_copy.headless_opts.initramfs_path.empty()) {
                             if (const auto sp = qiv::app::ensure_userdata_sparse_size(
                                     android_plan->userdata_img, out.launch_instance_cfg->storage_gb);
                                 !sp.has_value()) {
@@ -2025,7 +2026,9 @@ int main(int argc, char** argv) {
                     }
 
                     hopts.kernel_path = android_plan->kernel_path;
-                    hopts.initramfs_path = android_plan->ramdisk_path;
+                    if (opts_copy.headless_opts.initramfs_path.empty()) {
+                        hopts.initramfs_path = android_plan->ramdisk_path;
+                    }
                     if (!opts_copy.cmdline_explicit) {
                         hopts.cmdline = android_plan->cmdline;
                     }
@@ -3119,7 +3122,7 @@ int main(int argc, char** argv) {
                                         return;
                                     }
                                     auto obs = qiv::app::probe_developer_guest_health(
-                                        *adb_ptr, serial, tuple_copy);
+                                        *adb_ptr, serial, tuple_copy, &dev_root_probe_cancel);
                                     if (!obs.has_value() ||
                                         dev_root_probe_cancel.load(std::memory_order_acquire)) {
                                         return;
