@@ -2,8 +2,8 @@
 # Phase 7B.8 — G0–G3 Qualification Audit (QivRoot 0.1.1 & Magisk v31.1)
 
 **Date:** 2027-01-01
-**Branch:** `feat/phase-7b8b-qivroot-qualification` (forked from `main` @ `3d4402c`)
-**Status:** **`G0`–`G3` Verified — Approval Gate D (Developer Preview) & Approval Gate E (Optional Distribution) Explicitly OPEN** — All four gates (`G0` disposable feasibility, `G1` owner-signed `QivRoot 0.1.1` device qualification, `G2` host integration, and `G3` `30+10` live cycles, interop matrix, quiet Stock regression baseline, rollback drill, and `7B8-RECOVERY.md`) are verified inside isolated disposable lab directories. Stock staging, live user instances, and companion `QivRoot` remained unmodified. *(Sections 1–7 preserve the historical G0 snapshot and Section 8 preserves the historical G1 snapshot before G2 catalog registration.)*
+**Branch:** `feat/phase-7b8b-qivroot-qualification` → merged into `main` @ `6afdc7d` (PR `#52`, 11/11 CI & CodeQL pass, `0` open alerts)
+**Status:** **`G0`–`G3` Verified · Approval Gate D (Local Developer Preview) APPROVED by Owner (2027-01-01) · Approval Gate E (Optional Public Distribution) OPEN / Deferred to Phase 7E** — All four gates (`G0` disposable feasibility, `G1` owner-signed `QivRoot 0.1.1` device qualification, `G2` host integration, and `G3` `30+10` live cycles, interop matrix, quiet Stock regression baseline, rollback drill, and `7B8-RECOVERY.md`) are verified inside isolated disposable lab directories. Stock staging, live user instances, and companion `QivRoot` remained unmodified. *(Sections 1–7 preserve the historical G0 snapshot and Section 8 preserves the historical G1 snapshot before G2 catalog registration.)*
 
 ---
 
@@ -322,5 +322,5 @@ Post-G3 SHA-256 verification confirmed all qualified inputs remained byte-for-by
 | `G1` — Standalone `QivRoot 0.1.1` Device Qualification | **Verified** (Section 8) |
 | `G2` — `QivPlayer` Host Integration & Recovery | **Verified** (Sections 9–10) |
 | `G3` — Reliability (`30+10` cycles), Interop & Perf | **Verified** (Sections 10–13) |
-| **Approval Gate D — Developer Preview** | **OPEN — awaiting final owner sign-off** |
-| **Approval Gate E — Optional Distribution** | **OPEN — awaiting legal/licensing review & owner GO** |
+| **Approval Gate D — Developer Preview** | **APPROVED by owner (2027-01-01)** — Local/internal developer preview enabled (Stock remains default) |
+| **Approval Gate E — Optional Distribution** | **OPEN / Deferred to Phase 7E** — Awaiting public release readiness, legal/licensing review & owner GO |

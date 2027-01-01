@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 # Phase 7B.8 — Optional Per-Instance Developer Root Access (`QivRoot` Companion Integration & Magisk Qualification)
 
-**Date:** 2027-01-01 (Synchronized with `QivRoot 0.1.1` @ `c8a700e` and Phase 7B.8 G0–G3 qualification)
-**Status:** **`G0`–`G3` Verified — Approval Gate D (Developer Preview) & Approval Gate E (Optional Distribution) Explicitly OPEN** — Stock remains clean, unrooted, and default; `30/30` live enable/restart/disable cycles, `10/10` live fault-injection recovery cycles, interop matrix, quiet Stock regression baseline, rollback drill, and `7B8-RECOVERY.md` completed. See `docs/plans/phase-7b/7B8-QIVROOT-AUDIT.md` and `docs/plans/phase-7b/7B8-RECOVERY.md`.
+**Date:** 2027-01-01 (Synchronized with `QivRoot 0.1.1` @ `c8a700e`, Phase 7B.8 G0–G3 qualification, PR `#52` @ `6afdc7d`, and Owner Gate D Approval)
+**Status:** **`G0`–`G3` Verified · Approval Gate D (Local Developer Preview) APPROVED (2027-01-01) · Approval Gate E (Optional Public Distribution) OPEN / Deferred to Phase 7E** — Stock remains clean, unrooted, and default; `30/30` live enable/restart/disable cycles, `10/10` live fault-injection recovery cycles, interop matrix, quiet Stock regression baseline, rollback drill, and `7B8-RECOVERY.md` completed. See `docs/plans/phase-7b/7B8-QIVROOT-AUDIT.md` and `docs/plans/phase-7b/7B8-RECOVERY.md`.
 **Roadmap Position:** `Phase 7B.0–7B.7 (DONE, main @ 30635c6)` → **Phase 7B.8 (`QivRoot` Integration & Qualification — this workstream)** → **Phase 7B.9 (Phase 7B Exit Gate & Owner-Signed `D8` Shipping Verification)** → **Phase 7C (`x86` + `armeabi-v7a` 32-bit Multilib ABI & Binary Translation)**
 **Companion Repository:** `..\QivRoot\` ([redwan-cse/QivRoot](https://github.com/redwan-cse/QivRoot), separate repository boundary analogous to `..\QivAppCloner\`; zero Magisk APKs, private keys, raw logs, or machine-specific paths in Git)
 
@@ -38,7 +38,7 @@ Independently verified read-only against `..\QivRoot\` (`main` @ `c8a700e9e629ae
 | **Source Input SHA-256** | `7cfac5601567418fe3efe4b6f1f2f74ed14ddb246bbc66b3c3ed5e7346c2f0bd` (`docs/evidence/qivroot-candidate.json`) |
 | **Release & Signing Status** | `unsigned-review-only` (`signer_sha256: null`, `approved_pairing: null`) — review input only; no production signing identity or approved host/guest pairing exists |
 | **Research Manager Pin** | Upstream `Magisk-v31.1.apk` (`com.topjohnwu.magisk`, `31100`, `10,679,283` B, APK SHA-256 `89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7`, single v2 signer SHA-256 `b4cb83b4dad99f997dbe872f013aa16c14eec41d167021f371f7e1330f273ee6`, approval `unapproved`) |
-| **Live Gate Status** | **`G0`–`G3` Verified** · **Gate D (Developer Preview) & Gate E (Optional Distribution): OPEN** |
+| **Live Gate Status** | **`G0`–`G3` Verified** · **Gate D (Local Developer Preview): APPROVED (2027-01-01)** · **Gate E (Optional Public Distribution): OPEN / Deferred to Phase 7E** |
 
 > **Historical baseline note:** Earlier records (`2026-12-29` `codex/offline-feasibility` @ `0685374` with `86`/`93` Python & `13`/`13` JVM tests, `QivRoot 0.1.0` receipt `qivroot-0.1.0.json`, and historical isolated debug host builds on QivPlayer `052591cf9d07` / `aosp16-7b2`) remain preserved in `..\QivRoot\docs\evidence\` as archival snapshots only; `QivRoot 0.1.1` (`c8a700e`) supersedes them as the authoritative standalone baseline.
 
@@ -71,7 +71,7 @@ Independently verified read-only against `..\QivRoot\` (`main` @ `c8a700e9e629ae
 | **T7 — APK verification** | Complete (production signing Gate E open) | Owner-local `QivRoot 0.1.1` signed & verified via `verify_qivroot.py` |
 | **T8 — QivPlayer integration (`G2`)** | **Verified** | Host lifecycle, private ADB, `BootMemory`/`QivBlkDevice::adopt`, opt-in dev image, Settings UI, 5-stage activation, offline recovery (`75d33ae`..`5e43dbb`) |
 | **T9 — Reliability qualification (`G3`)** | **Verified** | `30/30` live cycles + `10/10` fault recoveries + interop matrix + `QivAppCloner` + quiet Stock baseline + rollback drill (`3269679`) |
-| **Final release and distribution gates (`G4`)** | **OPEN (Gates D & E)** | Production signing/distribution, legal/GPLv3 review, and owner GO |
+| **Final release and distribution gates (`G4`)** | **Gate D APPROVED · Gate E Deferred (Phase 7E)** | Gate D approved 2027-01-01 for local developer preview; Gate E (public distribution, legal/GPLv3 review, owner GO) deferred to Phase 7E |
 
 ---
 
@@ -161,12 +161,13 @@ All entry prerequisites below must be satisfied and reviewed before launching an
 - [x] Executed interoperability matrix: `Low`/`Desktop`, `ANGLE`/`Vulkan`, subsystems, Digitalis `x86_64` & `arm64-v8a`, Magisk feature matrix (`Zygisk` `unsupported`, `Safe Mode` `supported`), and **`QivAppCloner`** profile isolation + grant non-inheritance.
 - [x] Registered `[phase7b][hw][qivroot_stock]` and opt-in `[phase7b][hw][qivroot]` in `tools/run_hw_nightly.ps1` (`65` disjoint filters = `139` tests) and recorded complete evidence in `7B8-QIVROOT-AUDIT.md`.
 
-### F. `G4` — Release Readiness (**OPEN — Requires Gate D & Gate E Owner Sign-Off**)
-- [ ] Production signing identity approval & repeatable signed build verification.
-- [ ] Distribution and licensing review (including GPLv3+ separate acquisition of upstream Magisk and `QivRoot` project license).
-- [ ] Published supported compatibility matrix (`..\QivRoot\docs\compatibility.md` + `QivPlayer` audit).
+### F. `G4` — Release Readiness (**Gate D APPROVED 2027-01-01 · Gate E Deferred to Phase 7E**)
+- [x] **Gate D — Local Developer Preview sign-off:** Approved by owner (2027-01-01) after `G0`–`G3` verification (`30/30` cycles, `10/10` fault recoveries, `QivAppCloner` clone isolation, quiet Stock baseline) and PR `#52` (`6afdc7d`) 11/11 CI & CodeQL pass (`0` alerts). Stock remains default.
+- [ ] *(Gate E / Phase 7E)* Production signing identity approval & repeatable signed build verification for public distribution.
+- [ ] *(Gate E / Phase 7E)* Distribution and licensing review (including GPLv3+ separate acquisition of upstream Magisk and `QivRoot` project license).
+- [ ] *(Gate E / Phase 7E)* Published supported compatibility matrix (`..\QivRoot\docs\compatibility.md` + `QivPlayer` audit).
 - [x] Operator recovery runbook (`docs/plans/phase-7b/7B8-RECOVERY.md`) covering every `errorCode` (`runtimeUnavailable`, `managerUnavailable`, `incompatible`, `ambiguousPair`, `busy`, `timeout`, `stockMissing`), catalog withdrawal, and executed rollback drill.
-- [ ] Final security, performance, and qualification acceptance sign-off and explicit owner GO for optional developer distribution (Stock remains default).
+- [ ] *(Gate E / Phase 7E)* Final security, performance, and qualification acceptance sign-off and explicit owner GO for optional public developer distribution (Stock remains default).
 
 ---
 
@@ -178,7 +179,7 @@ All entry prerequisites below must be satisfied and reviewed before launching an
 | **G1 — Standalone App (`T5`–`T7`)** | **Verified** | Owner-signed `QivRoot` APK verified independently (`verify_qivroot.py`), exact `/product/app/QivRoot/QivRoot.apk` placement in dev image only, real user-0-only `.Launcher` provisioning, real `MagiskManager` verification/replacement/navigation, `4/4` `RootDeviceTest` instrumentation tests passing on device, full accessibility/input/lifecycle verification. | Signing trust list stays empty until approved; any manifest/path/signer mismatch blocks provisioning and fails closed. |
 | **G2 — Host Integration (`T8`)** | **Verified** | Isolated feature PR in `QivPlayer`, persistent UUID + `.developer/<uuid>/` transactional store, `BootMemory` + `QivBlkDevice::adopt`, `Developer options → Root access` UI + offline `Boot stock now`, read-only status transport, fault-injection suite, CI/CodeQL/`clang-tidy`/hygiene green, Stock baseline untouched. | Crash before atomic pointer replacement recovers to prior pair; crash after replacement keeps new pair; corrupt/ambiguous records preserve both pairs and allow independent Stock boot. |
 | **G3 — Reliability (`T9`)** | **Verified** | `30` live enable/restart/disable cycles + `10` interrupted-update cycles, full `Low`/`Desktop` + ANGLE/Vulkan + Digitalis + `QivAppCloner` interop matrix, quiet Stock baseline (`< 1.0%` idle CPU, `0` HLT, `0` readbacks, `0` stock AVCs). | Any data loss, unintended grant, stuck lock, or failed offline recovery blocks Gate D preview sign-off. |
-| **G4 — Optional Distribution** | **OPEN (Gates D & E)** | Repeatable signed build, legal/license sign-off, `7B8-RECOVERY.md`, catalog withdrawal & rollback drill, owner GO. | Regressed tuple is immediately withdrawn from catalog for new activations while existing workspaces retain offline **Boot stock now** without silent deletion or mutation. |
+| **G4 — Optional Distribution** | **Gate D APPROVED · Gate E Deferred (Phase 7E)** | Gate D approved 2027-01-01 for local developer preview; Gate E (repeatable public signed build, legal/license sign-off, owner GO) deferred to Phase 7E. `7B8-RECOVERY.md` + catalog withdrawal & rollback drill verified. | Regressed tuple is immediately withdrawn from catalog for new activations while existing workspaces retain offline **Boot stock now** without silent deletion or mutation. |
 
 ---
 
@@ -189,8 +190,8 @@ Implementation and live qualification of Phase 7B.8 pause at five explicit owner
 1. **Approval Gate A (Pre-G0 Disposable Feasibility):** Written approval of the exact post-`7B.7` clean NVMe host/guest/kernel/Magisk v31.1 tuple, disposable lab path and storage budget, confined upstream adapter invocation, and time-limited disposable developer-only SELinux policy diff exception for `u:r:magisk:s0` (global enforcing mandatory; zero stock permissive domains; expires with the experiment).
 2. **Approval Gate B (`QivRoot` Signing & License):** Selection of an owner-controlled `QivRoot` release signing certificate stored strictly outside Git and CI, approval of `QivRoot`'s project license, and approval of the external public signing/pairing review record before populating the trusted signed-review allowlist.
 3. **Approval Gate C (`QivPlayer` Integration Branch):** Explicit owner GO to land `T8` host lifecycle, private ADB, verified handoff, opt-in developer AOSP build, and Settings UI changes on an isolated `QivPlayer` feature branch.
-4. **Approval Gate D (Developer Preview):** Owner review of `G3` 30+10 cycle evidence, interop matrix, and performance comparisons before enabling limited developer preview.
-5. **Approval Gate E (Optional Distribution):** Final legal/licensing review (including separate upstream Magisk acquisition) and explicit owner GO for optional developer release while Stock remains the default.
+4. **Approval Gate D (Developer Preview):** **APPROVED by owner (2027-01-01)** following review of `G3` `30+10` cycle evidence, interop matrix, performance comparisons, and PR `#52` (`6afdc7d`) green CI/CodeQL for local/internal developer preview (Stock remains default).
+5. **Approval Gate E (Optional Distribution):** **OPEN / DEFERRED to Phase 7E** per owner decision (2027-01-01) — final legal/licensing review (including separate upstream Magisk acquisition), production key-rotation procedures, and explicit owner GO for public developer distribution while Stock remains the default.
 
 ---
 
