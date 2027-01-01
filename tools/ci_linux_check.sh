@@ -129,6 +129,16 @@ build_gpu_worker_ipc_fuzzer() {
         -o "${out_bin}"
 }
 
+build_root_status_fuzzer() {
+    local out_bin="$1"
+    "${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+        -Wall -Wextra -Werror \
+        -Ihost -Icommon/include \
+        guest/tests/fuzz_root_status_json.cpp \
+        host/app/root_status_contract.cpp \
+        -o "${out_bin}"
+}
+
 # In public CI (CI=true), suppress raw fuzzer/sanitizer/VVL logs (decision D14):
 # print only libFuzzer stat:: lines and a safe pass/fail message.
 run_fuzzer_step() {
@@ -163,7 +173,8 @@ if [[ "${BUILD_FUZZERS_ONLY}" -eq 1 ]]; then
     build_display_sync_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_display_sync"
     build_video_wire_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_video_wire"
     build_gpu_worker_ipc_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_gpu_worker_ipc"
-    echo "[QivPlayer Linux CI] Built fuzzers in build/fuzz/ (fuzz_vulkan_wire, fuzz_vulkan_wire_oracle, fuzz_audio_capture, fuzz_display_sync, fuzz_video_wire, fuzz_gpu_worker_ipc)."
+    build_root_status_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_root_status_json"
+    echo "[QivPlayer Linux CI] Built fuzzers in build/fuzz/ (fuzz_vulkan_wire, fuzz_vulkan_wire_oracle, fuzz_audio_capture, fuzz_display_sync, fuzz_video_wire, fuzz_gpu_worker_ipc, fuzz_root_status_json)."
     exit 0
 fi
 
@@ -842,6 +853,85 @@ run_fuzzer_step "fuzz_gpu_worker_ipc" "${TMP_DIR}/gpu_worker_ipc_fuzz.log" \
         "${TMP_DIR}/fuzz_gpu_worker_ipc" "${GPU_IPC_FUZZ_CORPUS}" \
         -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux GpuWorkerIpc libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
+
+build_root_status_fuzzer "${TMP_DIR}/fuzz_root_status_json"
+ROOT_STATUS_FUZZ_CORPUS="${TMP_DIR}/root_status_fuzz_corpus"
+mkdir -p "${ROOT_STATUS_FUZZ_CORPUS}"
+python3 - "${ROOT_STATUS_FUZZ_CORPUS}" <<'PY'
+import json, pathlib, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+def base(**overrides):
+    doc = {
+        "schema": 1,
+        "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "generation": 7,
+        "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "sequence": 11,
+        "requestedMode": None,
+        "selectedMode": "developer",
+        "runningMode": "developer",
+        "phase": "active",
+        "runtime": {"state": "responding", "source": "daemonVersion", "observedAtMs": 9000, "expiresAtMs": 12000},
+        "manager": {"state": "verified", "source": "packageIdentity", "observedAtMs": 9000, "expiresAtMs": 12000},
+        "buildId": "lab-36",
+        "magiskVersion": "31.1",
+        "qivRootVersion": "0.1.0",
+        "errorCode": None,
+        "retryable": False,
+    }
+    doc.update(overrides)
+    return doc
+
+fixtures = {
+    "valid_healthy.json": base(),
+    "valid_candidate.json": base(requestedMode="developer", selectedMode="stock", phase="verifying"),
+    "valid_incompatible.json": base(phase="degraded", manager={"state": "incompatible", "source": "packageIdentity", "observedAtMs": 9000, "expiresAtMs": 12000}, errorCode="incompatible", retryable=True),
+    "valid_manager_only.json": base(phase="degraded", runtime={"state": "absent", "source": "daemonVersion", "observedAtMs": 9000, "expiresAtMs": 12000}, errorCode="runtimeUnavailable", retryable=True),
+    "valid_missing_manager.json": base(phase="degraded", manager={"state": "absent", "source": "packageIdentity", "observedAtMs": 9000, "expiresAtMs": 12000}, errorCode="managerUnavailable", retryable=True),
+    "valid_recovery.json": base(runningMode="unknown", phase="recoveryRequired", runtime={"state": "unknown", "source": "daemonVersion", "observedAtMs": 9000, "expiresAtMs": 12000}, manager={"state": "unknown", "source": "packageIdentity", "observedAtMs": 9000, "expiresAtMs": 12000}, magiskVersion=None, errorCode="ambiguousPair", retryable=False),
+    "valid_stale_runtime.json": base(phase="degraded", runtime={"state": "responding", "source": "daemonVersion", "observedAtMs": 9000, "expiresAtMs": 10000}, errorCode="runtimeUnavailable", retryable=True),
+    "valid_stock.json": base(selectedMode="stock", runningMode="stock", phase="off", runtime={"state": "absent", "source": "daemonVersion", "observedAtMs": 9000, "expiresAtMs": 12000}, manager={"state": "absent", "source": "packageIdentity", "observedAtMs": 9000, "expiresAtMs": 12000}, magiskVersion=None),
+    "valid_stopped.json": base(selectedMode="stock", runningMode="stopped", phase="off", runtime={"state": "unknown", "source": "daemonVersion", "observedAtMs": 9000, "expiresAtMs": 12000}, manager={"state": "unknown", "source": "packageIdentity", "observedAtMs": 9000, "expiresAtMs": 12000}, magiskVersion=None),
+    "invalid_action.json": base(action="switch"),
+    "invalid_active.json": base(selectedMode="stock"),
+    "invalid_schema.json": base(schema=2),
+}
+for name, doc in fixtures.items():
+    (out_dir / name).write_text(json.dumps(doc, separators=(",", ":")), encoding="utf-8")
+
+(out_dir / "invalid_dup_key.json").write_text(
+    json.dumps(base(), separators=(",", ":")).replace('"schema":1,', '"schema":1,"schema":1,'),
+    encoding="utf-8",
+)
+(out_dir / "invalid_float.json").write_text(
+    json.dumps(base(), separators=(",", ":")).replace('"sequence":11', '"sequence":11.0'),
+    encoding="utf-8",
+)
+(out_dir / "invalid_oversize.json").write_text(
+    (" " * 4097) + json.dumps(base(), separators=(",", ":")),
+    encoding="utf-8",
+)
+(out_dir / "valid_state.json").write_text(
+    json.dumps({"schema": 1, "instanceUuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "selectedMode": "developer", "generation": 2, "lastCommittedGeneration": 2, "epoch": 2, "ambiguous": False}, separators=(",", ":")),
+    encoding="utf-8",
+)
+(out_dir / "valid_operation.json").write_text(
+    json.dumps({"schema": 1, "instanceUuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "kind": "enable", "epoch": 1, "candidateGeneration": 1, "sourceGeneration": 0, "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "stage": "published", "writerExited": False}, separators=(",", ":")),
+    encoding="utf-8",
+)
+(out_dir / "valid_boot.json").write_text(
+    json.dumps({"schema": 1, "instanceUuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "generation": 1, "kernelSha256": "a" * 64, "systemSha256": "b" * 64, "vendorSha256": "c" * 64, "ramdiskSha256": "d" * 64, "initialUserdataSha256": "e" * 64}, separators=(",", ":")),
+    encoding="utf-8",
+)
+PY
+run_fuzzer_step "fuzz_root_status_json" "${TMP_DIR}/root_status_fuzz.log" \
+    env \
+        ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_root_status_json" "${ROOT_STATUS_FUZZ_CORPUS}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4608 -max_total_time=15 -verbosity=0 -print_final_stats=1
+echo "[Linux RootStatusJson libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
 echo "[QivPlayer Linux CI] 7/8 Building & running Mesa Lavapipe + VK_LAYER_KHRONOS_validation gate..."
 LVP_ICD=""
