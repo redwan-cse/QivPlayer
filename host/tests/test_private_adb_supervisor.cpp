@@ -130,7 +130,7 @@ std::wstring make_parent_env(const std::vector<std::wstring_view>& kvs) {
 
 } // namespace
 
-TEST_CASE("build_isolated_adb_env_block overrides homes and strips ADB_VENDOR_KEYS",
+TEST_CASE("build_isolated_adb_env_block overrides homes and pins owned ADB_VENDOR_KEYS",
           "[private_adb][phase7b8]") {
     const std::filesystem::path isolated_home = L"C:\\QivTemp\\isolated_adb_home";
     const std::wstring parent_env = make_parent_env({
@@ -156,7 +156,9 @@ TEST_CASE("build_isolated_adb_env_block overrides homes and strips ADB_VENDOR_KE
         by_key[to_lower_ascii(k)].push_back(v);
     }
 
-    CHECK_FALSE(by_key.contains(L"adb_vendor_keys"));
+    REQUIRE(by_key[L"adb_vendor_keys"].size() == 1u);
+    CHECK(by_key[L"adb_vendor_keys"][0] == (isolated_home / L"adbkey").wstring());
+    CHECK(by_key[L"adb_vendor_keys"][0].find(L"leak") == std::wstring::npos);
     CHECK_FALSE(by_key.contains(L"android_serial"));
     CHECK_FALSE(by_key.contains(L"adb_server_socket"));
 
@@ -256,6 +258,21 @@ TEST_CASE("PrivateAdbSupervisor rejects missing adb_exe, server_port 5037, and r
         qiv::app::PrivateAdbConfig cfg{};
         cfg.adb_exe = fake_adb;
         cfg.key_home_dir = junction_home;
+        CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(cfg).has_value());
+    }
+    // Reject ';' delimiter (Win32 ADB_VENDOR_KEYS path-list separator) and control characters.
+    {
+        const auto semi_home = tmp.path / L"home;C:\\leak\\vendor.key";
+        qiv::app::PrivateAdbConfig cfg{};
+        cfg.adb_exe = fake_adb;
+        cfg.key_home_dir = semi_home;
+        CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(cfg).has_value());
+        CHECK_FALSE(std::filesystem::exists(semi_home));
+    }
+    {
+        qiv::app::PrivateAdbConfig cfg{};
+        cfg.adb_exe = fake_adb;
+        cfg.key_home_dir = tmp.path / L"home\nctrl";
         CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(cfg).has_value());
     }
 }

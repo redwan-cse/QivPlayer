@@ -53,8 +53,11 @@ create_unique_private_adb_temp_dir(
     std::wstring_view prefix);
 
 // Builds a double-NUL-terminated Unicode environment block isolated to `key_home_dir` and
-// loopback `server_port`, stripping ADB_VENDOR_KEYS / ANDROID_SERIAL / ADB_SERVER_SOCKET and
-// replacing ANDROID_USER_HOME / USERPROFILE / ADB server overrides case-insensitively.
+// loopback `server_port`, stripping inherited ADB_VENDOR_KEYS / ANDROID_SERIAL / ADB_SERVER_SOCKET
+// and replacing ANDROID_USER_HOME / USERPROFILE / ADB server overrides case-insensitively.
+// Pins ADB_VENDOR_KEYS strictly to `<key_home_dir>\adbkey` because Windows Platform-Tools adb.exe
+// unconditionally calls SHGetFolderPathW(CSIDL_PROFILE) for load_userkey() and ignores
+// ANDROID_USER_HOME / USERPROFILE (AOSP adb_utils.cpp).
 [[nodiscard]] std::vector<wchar_t> build_isolated_adb_env_block(
     const std::filesystem::path& key_home_dir,
     uint16_t server_port,
@@ -71,6 +74,9 @@ create_unique_private_adb_temp_dir(
 
 // Owner-bound private loopback ADB server supervisor confined to an isolated key home directory
 // and a Win32 Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE). Never targets global port 5037.
+// Rejects key_home_dir paths containing ';' (Win32 ADB_VENDOR_KEYS delimiter) or control chars (< 0x20).
+// Note: stock Windows adb.exe always calls SHGetFolderPathW(CSIDL_PROFILE) for load_userkey() before
+// loading the pinned ADB_VENDOR_KEYS=<key_home_dir>\adbkey, so guests must never trust the global key.
 class PrivateAdbSupervisor {
 public:
     ~PrivateAdbSupervisor();

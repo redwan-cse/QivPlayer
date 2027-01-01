@@ -275,15 +275,104 @@ bool path_has_reparse_component_if_exists(const std::filesystem::path& abs_path)
     return false;
 }
 
+bool contains_disallowed_key_home_char(std::wstring_view path_text) noexcept {
+    for (wchar_t ch : path_text) {
+        if (ch == L';' || static_cast<unsigned int>(ch) < 0x20u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<wchar_t> build_isolated_adb_env_block_for_key(
+    const std::filesystem::path& key_home_dir,
+    const std::filesystem::path& vendor_key_path,
+    uint16_t server_port,
+    std::wstring_view parent_env_block) {
+    std::map<std::wstring, std::wstring> sorted_entries;
+    std::vector<std::wstring> drive_entries;
+    size_t pos = 0u;
+    while (pos < parent_env_block.size()) {
+        if (parent_env_block[pos] == L'\0') {
+            break;
+        }
+        const size_t end = parent_env_block.find(L'\0', pos);
+        const std::wstring_view item = (end == std::wstring_view::npos)
+                                           ? parent_env_block.substr(pos)
+                                           : parent_env_block.substr(pos, end - pos);
+        const size_t eq = item.find(L'=');
+        if (eq != std::wstring_view::npos) {
+            if (eq == 0u) {
+                drive_entries.emplace_back(item);
+            } else {
+                const std::wstring_view key = item.substr(0u, eq);
+                if (!should_strip_env_key(key)) {
+                    sorted_entries[to_lower_key(key)] = std::wstring(item);
+                }
+            }
+        }
+        if (end == std::wstring_view::npos) {
+            break;
+        }
+        pos = end + 1u;
+    }
+
+    const std::wstring home_w = key_home_dir.wstring();
+    // Windows Platform-Tools adb.exe (e.g. 37.0.3, AOSP adb_utils.cpp:276-288) unconditionally
+    // calls SHGetFolderPathW(NULL, CSIDL_PROFILE, ...) in adb_get_homedir_path(), ignoring
+    // ANDROID_USER_HOME, USERPROFILE, HOME, HOMEDRIVE/HOMEPATH, and ANDROID_SDK_HOME.
+    // Pin ADB_VENDOR_KEYS strictly to the single owned private key inside key_home_dir so adb.exe
+    // actually presents our isolated keypair during A_AUTH (inherited parent ADB_VENDOR_KEYS is
+    // stripped above). Note: stock adb.exe still calls load_userkey() on %CSIDL_PROFILE%\.android\adbkey
+    // before reading ADB_VENDOR_KEYS, so isolated guests must only authorize their own key_home_dir pubkey.
+    sorted_entries[L"adb_local_transport_max_port"] = L"ADB_LOCAL_TRANSPORT_MAX_PORT=5554";
+    sorted_entries[L"adb_vendor_keys"] = L"ADB_VENDOR_KEYS=" + vendor_key_path.wstring();
+    sorted_entries[L"android_adb_server_address"] = L"ANDROID_ADB_SERVER_ADDRESS=127.0.0.1";
+    sorted_entries[L"android_adb_server_port"] = L"ANDROID_ADB_SERVER_PORT=" + std::to_wstring(server_port);
+    sorted_entries[L"android_user_home"] = L"ANDROID_USER_HOME=" + home_w;
+    sorted_entries[L"userprofile"] = L"USERPROFILE=" + home_w;
+
+    std::vector<wchar_t> block;
+    size_t total_chars = 1u;
+    for (const auto& entry : drive_entries) {
+        total_chars += entry.size() + 1u;
+    }
+    for (const auto& [k, entry] : sorted_entries) {
+        total_chars += entry.size() + 1u;
+    }
+    block.reserve(std::max<size_t>(2u, total_chars));
+    for (const auto& entry : drive_entries) {
+        block.insert(block.end(), entry.begin(), entry.end());
+        block.push_back(L'\0');
+    }
+    for (const auto& [k, entry] : sorted_entries) {
+        block.insert(block.end(), entry.begin(), entry.end());
+        block.push_back(L'\0');
+    }
+    if (block.empty()) {
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+
 std::expected<std::filesystem::path, std::string> validate_and_ensure_key_home(
     const std::filesystem::path& raw_key_home) {
     if (raw_key_home.empty()) {
         return std::unexpected("key_home_dir is empty");
     }
+    // Reject ';' (Win32 ADB_VENDOR_KEYS path-list delimiter) and ASCII control characters (< 0x20)
+    // so key_home_dir cannot inject extra key paths into ADB_VENDOR_KEYS or corrupt env parsing.
+    if (contains_disallowed_key_home_char(raw_key_home.wstring())) {
+        return std::unexpected("key_home_dir contains disallowed ';' delimiter or control character");
+    }
     std::error_code ec;
     std::filesystem::path abs_dir = std::filesystem::absolute(raw_key_home, ec);
     if (ec || abs_dir.empty()) {
         return std::unexpected("failed to resolve absolute key_home_dir");
+    }
+    if (contains_disallowed_key_home_char(abs_dir.wstring())) {
+        return std::unexpected("resolved key_home_dir contains disallowed ';' delimiter or control character");
     }
     if (path_has_reparse_component_if_exists(abs_dir)) {
         return std::unexpected("refusing reparse point on key_home_dir: " + abs_dir.string());
@@ -540,63 +629,8 @@ std::vector<wchar_t> build_isolated_adb_env_block(
     const std::filesystem::path& key_home_dir,
     uint16_t server_port,
     std::wstring_view parent_env_block) {
-    std::map<std::wstring, std::wstring> sorted_entries;
-    std::vector<std::wstring> drive_entries;
-    size_t pos = 0u;
-    while (pos < parent_env_block.size()) {
-        if (parent_env_block[pos] == L'\0') {
-            break;
-        }
-        const size_t end = parent_env_block.find(L'\0', pos);
-        const std::wstring_view item = (end == std::wstring_view::npos)
-                                           ? parent_env_block.substr(pos)
-                                           : parent_env_block.substr(pos, end - pos);
-        const size_t eq = item.find(L'=');
-        if (eq != std::wstring_view::npos) {
-            if (eq == 0u) {
-                drive_entries.emplace_back(item);
-            } else {
-                const std::wstring_view key = item.substr(0u, eq);
-                if (!should_strip_env_key(key)) {
-                    sorted_entries[to_lower_key(key)] = std::wstring(item);
-                }
-            }
-        }
-        if (end == std::wstring_view::npos) {
-            break;
-        }
-        pos = end + 1u;
-    }
-
-    const std::wstring home_w = key_home_dir.wstring();
-    sorted_entries[L"adb_local_transport_max_port"] = L"ADB_LOCAL_TRANSPORT_MAX_PORT=5554";
-    sorted_entries[L"android_adb_server_address"] = L"ANDROID_ADB_SERVER_ADDRESS=127.0.0.1";
-    sorted_entries[L"android_adb_server_port"] = L"ANDROID_ADB_SERVER_PORT=" + std::to_wstring(server_port);
-    sorted_entries[L"android_user_home"] = L"ANDROID_USER_HOME=" + home_w;
-    sorted_entries[L"userprofile"] = L"USERPROFILE=" + home_w;
-
-    std::vector<wchar_t> block;
-    size_t total_chars = 1u;
-    for (const auto& entry : drive_entries) {
-        total_chars += entry.size() + 1u;
-    }
-    for (const auto& [k, entry] : sorted_entries) {
-        total_chars += entry.size() + 1u;
-    }
-    block.reserve(std::max<size_t>(2u, total_chars));
-    for (const auto& entry : drive_entries) {
-        block.insert(block.end(), entry.begin(), entry.end());
-        block.push_back(L'\0');
-    }
-    for (const auto& [k, entry] : sorted_entries) {
-        block.insert(block.end(), entry.begin(), entry.end());
-        block.push_back(L'\0');
-    }
-    if (block.empty()) {
-        block.push_back(L'\0');
-    }
-    block.push_back(L'\0');
-    return block;
+    return build_isolated_adb_env_block_for_key(
+        key_home_dir, key_home_dir / L"adbkey", server_port, parent_env_block);
 }
 
 std::expected<std::wstring, std::string> build_private_adb_cmdline(
@@ -703,6 +737,7 @@ PrivateAdbSupervisor::create(PrivateAdbConfig cfg) {
         return std::unexpected("refusing unsafe .android entry inside key_home_dir");
     }
 
+    std::filesystem::path owned_priv_key = sup->key_home_dir_ / L"adbkey";
     // Ensure an isolated RSA keypair exists inside key_home_dir without touching %USERPROFILE%\.android
     // and without ever overwriting or bypassing an existing adbkey / adbkey.pub entry.
     const std::filesystem::path existing_pub = sup->pubkey_path();
@@ -711,6 +746,11 @@ PrivateAdbSupervisor::create(PrivateAdbConfig cfg) {
         if (!is_regular_non_reparse_file(expected_priv)) {
             sup->shutdown();
             return std::unexpected("adbkey.pub exists without a regular non-reparse matching adbkey");
+        }
+        owned_priv_key = expected_priv;
+        if (owned_priv_key != (sup->key_home_dir_ / L"adbkey")) {
+            sup->env_block_ = build_isolated_adb_env_block_for_key(
+                sup->key_home_dir_, owned_priv_key, port, parent_env.view());
         }
     } else {
         const std::filesystem::path pub_path = sup->key_home_dir_ / L"adbkey.pub";
@@ -761,7 +801,8 @@ PrivateAdbSupervisor::create(PrivateAdbConfig cfg) {
             }
             port = *next_port;
             sup->server_port_ = port;
-            sup->env_block_ = build_isolated_adb_env_block(sup->key_home_dir_, port, parent_env.view());
+            sup->env_block_ = build_isolated_adb_env_block_for_key(
+                sup->key_home_dir_, owned_priv_key, port, parent_env.view());
         }
 
         const std::wstring server_cmd =
