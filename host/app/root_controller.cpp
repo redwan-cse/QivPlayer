@@ -830,11 +830,15 @@ prepare_verified_managed_boot_artifacts(
     const std::filesystem::path& dev_stage_dir,
     const std::filesystem::path& kernel_path,
     const RootTupleEntry* approved_tuple,
-    bool force_stock_offline) {
+    bool force_stock_offline,
+    std::string_view pending_activation_boot_id) {
     const std::filesystem::path stock_ramdisk = stock_stage_dir / "android-ramdisk.cpio.gz";
     auto pair_res = force_stock_offline
                         ? store.select_stock_offline(mgr, instance_id, stock_ramdisk)
-                        : store.resolve_boot_pair(mgr, instance_id, stock_ramdisk);
+                        : (!pending_activation_boot_id.empty()
+                               ? store.resolve_pending_boot_pair(
+                                     mgr, instance_id, pending_activation_boot_id)
+                               : store.resolve_boot_pair(mgr, instance_id, stock_ramdisk));
     if (!pair_res.has_value()) {
         return std::unexpected(pair_res.error());
     }
@@ -1181,65 +1185,119 @@ bool RootActivationController::start_enable(EnableRequest req) {
             return;
         }
 
-        auto lock_res = req.mgr->acquire_lock(req.instance_id);
-        if (!lock_res.has_value()) {
-            finish_operation(
-                RootErrorCode::Busy,
-                true,
-                sanitize_error_detail(RootErrorCode::Busy, true));
-            return;
-        }
-
         const std::string boot_id = generate_instance_uuid();
-        RootGenerationHashes hashes{};
-        hashes.kernel_sha256 = req.tuple.kernel_sha256;
-        hashes.system_sha256 = req.tuple.system_sha256;
-        hashes.vendor_sha256 = req.tuple.vendor_sha256;
-        hashes.ramdisk_sha256 = req.tuple.derived_ramdisk_sha256;
-        hashes.initial_userdata_sha256 = req.tuple.userdata_template_sha256;
-
-        const std::filesystem::path template_ud = req.stock_stage_dir / "userdata.clean.ext4.img";
-        std::error_code tpl_ec;
-        const std::filesystem::path effective_template_ud =
-            std::filesystem::is_regular_file(template_ud, tpl_ec) && !tpl_ec
-                ? template_ud
-                : (req.stock_stage_dir / "userdata.ext4.img");
-
-        auto tpl_sha = sha256_regular_file_hex(effective_template_ud);
-        if (!tpl_sha.has_value() || !constant_time_eq(*tpl_sha, req.tuple.userdata_template_sha256)) {
-            finish_operation(
-                RootErrorCode::Incompatible,
-                false,
-                "Userdata template failed integrity verification.");
-            return;
-        }
-
-        auto beg = req.store->begin_enable(
-            *lock_res, *req.mgr, req.instance_id, *derived_res, effective_template_ud, hashes, boot_id);
-        if (!beg.has_value()) {
-            finish_operation(
-                beg.error().code,
-                beg.error().code == RootErrorCode::Busy,
-                sanitize_error_detail(beg.error().code, beg.error().code == RootErrorCode::Busy));
-            return;
-        }
-
-        if (cancel_.load(std::memory_order_acquire)) {
-            if (const auto ex = req.store->record_writer_exit(stock_cfg->instance_uuid, boot_id);
-                !ex.has_value()) {
-                finish_operation(ex.error().code, false, sanitize_error_detail(ex.error().code, false));
+        {
+            auto lock_res = req.mgr->acquire_lock(req.instance_id);
+            if (!lock_res.has_value()) {
+                finish_operation(
+                    RootErrorCode::Busy,
+                    true,
+                    sanitize_error_detail(RootErrorCode::Busy, true));
                 return;
             }
-            if (const auto rec = req.store->reconcile_after_crash(*lock_res, stock_cfg->instance_uuid);
-                !rec.has_value()) {
-                finish_operation(rec.error().code, false, sanitize_error_detail(rec.error().code, false));
+
+            auto cur_insp = req.store->inspect(stock_cfg->instance_uuid);
+            if (!cur_insp.has_value()) {
+                finish_operation(
+                    cur_insp.error().code,
+                    false,
+                    sanitize_error_detail(cur_insp.error().code, false));
                 return;
             }
-            finish_operation(RootErrorCode::None, false, "Cancelled. Stock instance unchanged.");
-            return;
+            if (cur_insp->journal_corrupt || cur_insp->pointer_ambiguous) {
+                finish_operation(
+                    RootErrorCode::AmbiguousPair,
+                    false,
+                    sanitize_error_detail(RootErrorCode::AmbiguousPair, false));
+                return;
+            }
+            // Exclusive InstanceLock proves no active writer owns any stale uncommitted journal.
+            if (cur_insp->pending_generation.has_value()) {
+                auto rec = req.store->reconcile_after_crash(*lock_res, stock_cfg->instance_uuid);
+                if (!rec.has_value()) {
+                    finish_operation(
+                        rec.error().code,
+                        false,
+                        sanitize_error_detail(rec.error().code, false));
+                    return;
+                }
+                cur_insp = std::move(rec);
+            }
+
+            if (cur_insp->selected_mode == RootMode::Developer &&
+                cur_insp->committed_generation.has_value()) {
+                finish_operation(
+                    RootErrorCode::None,
+                    false,
+                    "Developer root access is already active.");
+                return;
+            }
+            if (cur_insp->selected_mode == RootMode::Stock &&
+                cur_insp->last_committed_generation.has_value()) {
+                auto rep = req.store->begin_reopen(
+                    *lock_res, stock_cfg->instance_uuid, *cur_insp->last_committed_generation, boot_id);
+                if (!rep.has_value()) {
+                    finish_operation(
+                        rep.error().code,
+                        rep.error().code == RootErrorCode::Busy,
+                        sanitize_error_detail(rep.error().code, rep.error().code == RootErrorCode::Busy));
+                    return;
+                }
+            } else {
+                RootGenerationHashes hashes{};
+                hashes.kernel_sha256 = req.tuple.kernel_sha256;
+                hashes.system_sha256 = req.tuple.system_sha256;
+                hashes.vendor_sha256 = req.tuple.vendor_sha256;
+                hashes.ramdisk_sha256 = req.tuple.derived_ramdisk_sha256;
+                hashes.initial_userdata_sha256 = req.tuple.userdata_template_sha256;
+
+                const std::filesystem::path template_ud = req.stock_stage_dir / "userdata.clean.ext4.img";
+                std::error_code tpl_ec;
+                const std::filesystem::path effective_template_ud =
+                    std::filesystem::is_regular_file(template_ud, tpl_ec) && !tpl_ec
+                        ? template_ud
+                        : (req.stock_stage_dir / "userdata.ext4.img");
+
+                auto tpl_sha = sha256_regular_file_hex(effective_template_ud);
+                if (!tpl_sha.has_value() ||
+                    !constant_time_eq(*tpl_sha, req.tuple.userdata_template_sha256)) {
+                    finish_operation(
+                        RootErrorCode::Incompatible,
+                        false,
+                        "Userdata template failed integrity verification.");
+                    return;
+                }
+
+                auto beg = req.store->begin_enable(
+                    *lock_res, *req.mgr, req.instance_id, *derived_res,
+                    effective_template_ud, hashes, boot_id);
+                if (!beg.has_value()) {
+                    finish_operation(
+                        beg.error().code,
+                        beg.error().code == RootErrorCode::Busy,
+                        sanitize_error_detail(beg.error().code, beg.error().code == RootErrorCode::Busy));
+                    return;
+                }
+            }
+
+            if (cancel_.load(std::memory_order_acquire)) {
+                if (const auto ex = req.store->record_writer_exit(stock_cfg->instance_uuid, boot_id);
+                    !ex.has_value()) {
+                    finish_operation(ex.error().code, false, sanitize_error_detail(ex.error().code, false));
+                    return;
+                }
+                if (const auto rec = req.store->reconcile_after_crash(*lock_res, stock_cfg->instance_uuid);
+                    !rec.has_value()) {
+                    finish_operation(rec.error().code, false, sanitize_error_detail(rec.error().code, false));
+                    return;
+                }
+                finish_operation(RootErrorCode::None, false, "Cancelled. Stock instance unchanged.");
+                return;
+            }
+            // lock_res drops here so a managed child process can acquire InstanceLock exclusively.
         }
 
-        if (!req.start_and_probe) {
+        if (!req.launch_pending && !req.start_and_probe) {
             finish_operation(
                 RootErrorCode::None,
                 false,
@@ -1248,19 +1306,62 @@ bool RootActivationController::start_enable(EnableRequest req) {
         }
 
         set_progress(RootProgressStage::StartingAndroid, "Starting Android...");
-        auto probe_res = req.start_and_probe(boot_id, req.tuple, cancel_);
+        auto mark_checking_runtime = [this]() {
+            set_progress(RootProgressStage::CheckingRuntime, "Checking root runtime...");
+        };
+        auto probe_res = req.launch_pending
+                             ? req.launch_pending(boot_id, req.tuple, cancel_, mark_checking_runtime)
+                             : req.start_and_probe(boot_id, req.tuple, cancel_);
         if (cancel_.load(std::memory_order_acquire)) {
             if (const auto ex = req.store->record_writer_exit(stock_cfg->instance_uuid, boot_id);
                 !ex.has_value()) {
                 finish_operation(ex.error().code, false, sanitize_error_detail(ex.error().code, false));
                 return;
             }
-            if (const auto rec = req.store->reconcile_after_crash(*lock_res, stock_cfg->instance_uuid);
+            auto relock = req.mgr->acquire_lock(req.instance_id);
+            if (!relock.has_value()) {
+                finish_operation(
+                    RootErrorCode::Busy,
+                    true,
+                    "Cancellation requested; waiting for instance to stop before recovery.");
+                return;
+            }
+            if (const auto rec = req.store->reconcile_after_crash(*relock, stock_cfg->instance_uuid);
                 !rec.has_value()) {
                 finish_operation(rec.error().code, false, sanitize_error_detail(rec.error().code, false));
                 return;
             }
             finish_operation(RootErrorCode::None, false, "Cancelled. Stock instance unchanged.");
+            return;
+        }
+        if (req.child_commits_candidate) {
+            const auto post_insp = req.store->inspect(stock_cfg->instance_uuid);
+            if (post_insp.has_value() &&
+                !post_insp->pending_generation.has_value() &&
+                post_insp->selected_mode == RootMode::Developer &&
+                post_insp->committed_generation.has_value()) {
+                finish_operation(RootErrorCode::None, false, "Developer root access is active.");
+                return;
+            }
+            if (const auto ex = req.store->record_writer_exit(stock_cfg->instance_uuid, boot_id);
+                !ex.has_value()) {
+                std::fprintf(stderr, "[QivRoot] Warning: failed recording writer exit (%d).\n",
+                             static_cast<int>(ex.error().code));
+            }
+            if (probe_res.has_value()) {
+                const auto decision = evaluate_probe_transition(true, *probe_res, req.tuple.magisk_version);
+                if (decision.error_code != RootErrorCode::None) {
+                    finish_operation(
+                        decision.error_code,
+                        decision.retryable,
+                        sanitize_error_detail(decision.error_code, decision.retryable));
+                    return;
+                }
+            }
+            finish_operation(
+                RootErrorCode::RuntimeUnavailable,
+                true,
+                sanitize_error_detail(RootErrorCode::RuntimeUnavailable, true));
             return;
         }
         if (!probe_res.has_value()) {
@@ -1291,8 +1392,16 @@ bool RootActivationController::start_enable(EnableRequest req) {
             return;
         }
 
+        auto relock = req.mgr->acquire_lock(req.instance_id);
+        if (!relock.has_value()) {
+            finish_operation(
+                RootErrorCode::Busy,
+                true,
+                sanitize_error_detail(RootErrorCode::Busy, true));
+            return;
+        }
         auto commit_res = req.store->commit_candidate(
-            *lock_res, stock_cfg->instance_uuid, boot_id, true, true);
+            *relock, stock_cfg->instance_uuid, boot_id, true, true);
         if (!commit_res.has_value()) {
             finish_operation(
                 commit_res.error().code,

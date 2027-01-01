@@ -1714,6 +1714,141 @@ std::expected<RootBootPair, RootWorkspaceError> RootWorkspaceStore::resolve_boot
     return pair;
 }
 
+std::expected<RootBootPair, RootWorkspaceError> RootWorkspaceStore::resolve_pending_boot_pair(
+    const InstanceManager& mgr,
+    std::string_view instance_id,
+    std::string_view pending_boot_id) const {
+    if (!is_valid_root_contract_uuid(pending_boot_id)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible, "invalid pending activation boot UUID"));
+    }
+    auto cfg = mgr.load_stock_instance_strict(instance_id);
+    if (!cfg.has_value()) {
+        return std::unexpected(make_err(RootErrorCode::StockMissing, cfg.error()));
+    }
+    std::lock_guard<std::mutex> guard(op_mu_);
+    auto loaded = load_workspace_state(developer_root_, cfg->instance_uuid);
+    if (!loaded.has_value()) {
+        return std::unexpected(loaded.error());
+    }
+    if (!loaded->insp.has_developer_dir || loaded->insp.journal_corrupt ||
+        loaded->insp.pointer_ambiguous) {
+        return std::unexpected(make_err(
+            RootErrorCode::AmbiguousPair,
+            "developer workspace ambiguous; use offline stock recovery"));
+    }
+    if (!loaded->op_rec.has_value()) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible, "no pending activation journal found"));
+    }
+    const auto& op = *loaded->op_rec;
+    if (op.stage != RootOperationStage::Published || op.boot_id != pending_boot_id ||
+        op.candidate_generation == 0u) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "pending activation journal does not match requested boot id or stage"));
+    }
+    auto manifest = verify_generation_dir_intact(
+        developer_root_, cfg->instance_uuid, op.candidate_generation);
+    if (!manifest.has_value()) {
+        return std::unexpected(manifest.error());
+    }
+    const auto gen_dir = ws_dir_for(developer_root_, cfg->instance_uuid) /
+                         kGenerationsDir / std::to_string(op.candidate_generation);
+    RootBootPair pair{};
+    pair.mode = RootMode::Developer;
+    pair.generation = op.candidate_generation;
+    pair.ramdisk_path = gen_dir / kRamdiskFile;
+    pair.userdata_path = gen_dir / kUserdataFile;
+    pair.boot_hashes = manifest->hashes;
+    return pair;
+}
+
+std::expected<void, RootWorkspaceError> RootWorkspaceStore::write_live_status_snapshot(
+    std::string_view instance_uuid,
+    const RootStatusSnapshot& snapshot) const {
+    if (!is_valid_instance_uuid(instance_uuid)) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance UUID"));
+    }
+    if (snapshot.instance_id != instance_uuid) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible, "live status instance UUID mismatch"));
+    }
+    auto json = serialize_root_status_json(snapshot);
+    if (!json.has_value()) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, json.error()));
+    }
+    std::lock_guard<std::mutex> guard(op_mu_);
+    const auto ws_dir = ws_dir_for(developer_root_, instance_uuid);
+    const DWORD attrs = GetFileAttributesW(ws_dir.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible, "developer workspace directory missing or unsafe"));
+    }
+    return write_file_durable_atomic(developer_root_, ws_dir / "live_status.json", *json);
+}
+
+std::expected<std::optional<RootLiveStatusRead>, RootWorkspaceError>
+RootWorkspaceStore::read_live_status_snapshot(std::string_view instance_uuid) const {
+    if (!is_valid_instance_uuid(instance_uuid)) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance UUID"));
+    }
+    std::lock_guard<std::mutex> guard(op_mu_);
+    const auto ws_dir = ws_dir_for(developer_root_, instance_uuid);
+    const auto path = ws_dir / "live_status.json";
+    auto raw = read_bounded_file_no_reparse(developer_root_, path, kMaxRootStatusJsonBytes);
+    if (!raw.has_value()) {
+        return std::unexpected(raw.error());
+    }
+    if (!raw->has_value()) {
+        return std::optional<RootLiveStatusRead>{};
+    }
+    auto parsed = parse_root_status_json(**raw);
+    if (!parsed.has_value()) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, parsed.error()));
+    }
+    if (parsed->instance_id != instance_uuid) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible, "live status instance UUID mismatch"));
+    }
+    uint64_t age_ms = UINT64_MAX;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) != FALSE) {
+        FILETIME now_ft{};
+        GetSystemTimeAsFileTime(&now_ft);
+        ULARGE_INTEGER u_now{};
+        ULARGE_INTEGER u_mod{};
+        u_now.LowPart = now_ft.dwLowDateTime;
+        u_now.HighPart = now_ft.dwHighDateTime;
+        u_mod.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+        u_mod.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+        if (u_now.QuadPart >= u_mod.QuadPart) {
+            age_ms = (u_now.QuadPart - u_mod.QuadPart) / 10000ULL;
+        } else if ((u_mod.QuadPart - u_now.QuadPart) <= 50000000ULL) {
+            age_ms = 0u;
+        }
+    }
+    return std::optional<RootLiveStatusRead>(RootLiveStatusRead{
+        .snapshot = std::move(*parsed),
+        .file_age_ms = age_ms,
+    });
+}
+
+void RootWorkspaceStore::clear_live_status_snapshot(std::string_view instance_uuid) const noexcept {
+    if (!is_valid_instance_uuid(instance_uuid)) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(op_mu_);
+    const auto path = ws_dir_for(developer_root_, instance_uuid) / "live_status.json";
+    if (!check_no_reparse_if_exists(path, false, true).has_value()) {
+        return;
+    }
+    std::error_code ec;
+    (void)std::filesystem::remove(path, ec);
+}
+
 std::expected<void, RootWorkspaceError> RootWorkspaceStore::remove_developer_workspace(
     const InstanceManager& mgr,
     std::string_view instance_id) {

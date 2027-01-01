@@ -862,3 +862,342 @@ TEST_CASE(
         CHECK(insp->phase == RootPhase::Off);
     }
 }
+
+TEST_CASE(
+    "pending activation boot pair verifies matching boot_id, offline stock bypasses corrupt metadata, and live_status roundtrips",
+    "[root_controller][phase7b8]") {
+    using namespace qiv::app;
+
+    TempDir tmp("qiv_root_pending_boot");
+    const auto stock_stage = tmp.path / "stage" / "aosp16";
+    const auto dev_stage = resolve_developer_stage_dir(stock_stage);
+    const auto kernel_path = tmp.path / "bzImage";
+    const auto instances_dir = tmp.path / "instances";
+    const auto cache_dir = tmp.path / "cache";
+    const auto derived_src = tmp.path / "derived-ramdisk.cpio.gz";
+
+    const auto bz_bytes = make_pattern(2048u, 0x21u);
+    const auto stock_sys = make_pattern(4096u, 0x22u);
+    const auto stock_ven = make_pattern(4096u, 0x23u);
+    const auto stock_rd = make_pattern(1024u, 0x24u);
+    const auto stock_ud = make_pattern(8192u, 0x25u);
+    const auto dev_sys = make_pattern(4096u, 0x26u);
+    const auto dev_ven = make_pattern(4096u, 0x27u);
+    const auto dev_pristine_rd = make_pattern(1024u, 0x28u);
+    const auto dev_derived_rd = make_pattern(1536u, 0x29u);
+
+    write_bytes(kernel_path, bz_bytes);
+    write_bytes(stock_stage / "system.erofs.img", stock_sys);
+    write_bytes(stock_stage / "vendor.erofs.img", stock_ven);
+    write_bytes(stock_stage / "android-ramdisk.cpio.gz", stock_rd);
+    write_bytes(stock_stage / "userdata.ext4.img", stock_ud);
+    write_bytes(stock_stage / "userdata.clean.ext4.img", stock_ud);
+    write_bytes(dev_stage / "system.erofs.img", dev_sys);
+    write_bytes(dev_stage / "vendor.erofs.img", dev_ven);
+    write_bytes(dev_stage / "android-ramdisk.cpio.gz", dev_pristine_rd);
+    write_bytes(derived_src, dev_derived_rd);
+
+    const auto apk = build_minimal_valid_magisk_apk();
+    const auto apk_path = cache_dir / "magisk.apk";
+    write_bytes(apk_path, apk.bytes);
+
+    InstanceManager mgr(instances_dir);
+    auto inst = mgr.create_instance("Pending Test", stock_stage / "userdata.ext4.img");
+    REQUIRE(inst.has_value());
+
+    RootTupleEntry tuple{};
+    tuple.tuple_id = "pending-tuple";
+    tuple.host_commit = "8c96fec";
+    tuple.abi = "x86_64";
+    tuple.kernel_sha256 = sha256_hex(bz_bytes);
+    tuple.system_sha256 = sha256_hex(dev_sys);
+    tuple.vendor_sha256 = sha256_hex(dev_ven);
+    tuple.pristine_ramdisk_sha256 = sha256_hex(dev_pristine_rd);
+    tuple.userdata_template_sha256 = sha256_hex(stock_ud);
+    tuple.derived_ramdisk_sha256 = sha256_hex(dev_derived_rd);
+    tuple.magisk_version = "31.1";
+    tuple.magisk_version_code = 31100u;
+    tuple.magisk_url = "https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk";
+    tuple.magisk_apk_sha256 = apk.apk_sha256;
+    tuple.magisk_signer_sha256 = apk.signer_sha256;
+    tuple.magisk_expected_bytes = static_cast<uint64_t>(apk.bytes.size());
+
+    RootWorkspaceStore store(mgr.developer_root());
+
+    // 1. begin_enable + pending_activation_boot_id (matching vs mismatched).
+    const std::string boot_id = generate_instance_uuid();
+    const std::string wrong_boot_id = generate_instance_uuid();
+    RootGenerationHashes hashes{};
+    hashes.kernel_sha256 = tuple.kernel_sha256;
+    hashes.system_sha256 = tuple.system_sha256;
+    hashes.vendor_sha256 = tuple.vendor_sha256;
+    hashes.ramdisk_sha256 = tuple.derived_ramdisk_sha256;
+    hashes.initial_userdata_sha256 = tuple.userdata_template_sha256;
+    {
+        auto lock = mgr.acquire_lock(inst->id);
+        REQUIRE(lock.has_value());
+        REQUIRE(store.begin_enable(
+                         *lock, mgr, inst->id, derived_src,
+                         stock_stage / "userdata.clean.ext4.img", hashes, boot_id)
+                    .has_value());
+    }
+
+    auto mismatch = prepare_verified_managed_boot_artifacts(
+        store, mgr, inst->id, stock_stage, dev_stage, kernel_path, &tuple, false, wrong_boot_id);
+    REQUIRE_FALSE(mismatch.has_value());
+    CHECK(mismatch.error().code == RootErrorCode::Incompatible);
+
+    {
+        auto ok = prepare_verified_managed_boot_artifacts(
+            store, mgr, inst->id, stock_stage, dev_stage, kernel_path, &tuple, false, boot_id);
+        REQUIRE(ok.has_value());
+        CHECK(ok->mode == RootMode::Developer);
+        CHECK(ok->generation == 1u);
+        REQUIRE(ok->adopted_blks.size() == 3u);
+        CHECK(ok->verified_bzimage == bz_bytes);
+        CHECK(ok->verified_ramdisk == dev_derived_rd);
+    }
+
+    // 2. live_status.json roundtrip, UUID mismatch rejection, and clear.
+    RootStatusSnapshot snap{};
+    snap.schema = kRootStatusSchemaVersion;
+    snap.instance_id = inst->instance_uuid;
+    snap.generation = 1u;
+    snap.boot_id = boot_id;
+    snap.sequence = 2u;
+    snap.selected_mode = RootMode::Stock;
+    snap.requested_mode = RootMode::Developer;
+    snap.running_mode = RootRunningMode::Developer;
+    snap.phase = RootPhase::Verifying;
+    snap.runtime.state = RootRuntimeState::Unknown;
+    snap.runtime.source = std::string(kRootRuntimeSource);
+    snap.runtime.observed_at_ms = 100u;
+    snap.runtime.expires_at_ms = 100u + kMaxRootObservationTtlMs;
+    snap.manager.state = RootManagerState::Unknown;
+    snap.manager.source = std::string(kRootManagerSource);
+    snap.manager.observed_at_ms = 100u;
+    snap.manager.expires_at_ms = 100u + kMaxRootObservationTtlMs;
+    snap.build_id = tuple.tuple_id;
+    REQUIRE(store.write_live_status_snapshot(inst->instance_uuid, snap).has_value());
+    auto read_ls = store.read_live_status_snapshot(inst->instance_uuid);
+    REQUIRE(read_ls.has_value());
+    REQUIRE(read_ls->has_value());
+    CHECK((*read_ls)->snapshot.phase == RootPhase::Verifying);
+    CHECK((*read_ls)->snapshot.boot_id == boot_id);
+    CHECK((*read_ls)->file_age_ms < 5000u);
+    CHECK_FALSE(store.write_live_status_snapshot(wrong_boot_id, snap).has_value());
+    store.clear_live_status_snapshot(inst->instance_uuid);
+    auto after_clear = store.read_live_status_snapshot(inst->instance_uuid);
+    REQUIRE(after_clear.has_value());
+    CHECK_FALSE(after_clear->has_value());
+
+    // 3. start_enable() full 5-stage launch_pending with child_commits_candidate=true
+    //    (auto-reconciles the prior uncommitted journal above!).
+    {
+        std::atomic<bool> saw_checking_runtime{false};
+        RootActivationController ctrl;
+        RootActivationController::EnableRequest req{};
+        req.store = &store;
+        req.mgr = &mgr;
+        req.instance_id = inst->id;
+        req.stock_stage_dir = stock_stage;
+        req.dev_stage_dir = dev_stage;
+        req.kernel_path = kernel_path;
+        req.cache_dir = cache_dir;
+        req.tuple = tuple;
+        req.child_commits_candidate = true;
+        req.download_magisk = [apk_path](
+                                  const RootTupleEntry&,
+                                  const std::filesystem::path&,
+                                  const std::atomic<bool>&,
+                                  std::function<void(uint64_t, uint64_t)>)
+            -> std::expected<std::filesystem::path, std::string> {
+            return apk_path;
+        };
+        req.derive_ramdisk = [dev_derived_rd](
+                                 const std::filesystem::path&,
+                                 const std::filesystem::path&,
+                                 const std::filesystem::path& out_rd,
+                                 const RootTupleEntry&,
+                                 const std::atomic<bool>&)
+            -> std::expected<std::filesystem::path, std::string> {
+            if (!write_bytes_plain(out_rd, dev_derived_rd)) {
+                return std::unexpected("failed writing derived ramdisk");
+            }
+            return out_rd;
+        };
+        req.launch_pending = [&](const std::string& pending_boot_id,
+                                 const RootTupleEntry& t,
+                                 const std::atomic<bool>&,
+                                 const std::function<void()>& on_checking_runtime)
+            -> std::expected<RootProbeObservation, std::string> {
+            on_checking_runtime();
+            saw_checking_runtime.store(true, std::memory_order_release);
+            // Child acquires InstanceLock exclusively (proves controller released it!).
+            auto child_lock = mgr.acquire_lock(inst->id);
+            if (!child_lock.has_value()) {
+                return std::unexpected("parent failed releasing InstanceLock");
+            }
+            auto com = store.commit_candidate(
+                *child_lock, inst->instance_uuid, pending_boot_id, true, true);
+            if (!com.has_value()) {
+                return std::unexpected(com.error().message);
+            }
+            return RootProbeObservation{
+                .runtime_state = RootRuntimeState::Responding,
+                .manager_state = RootManagerState::Verified,
+                .magisk_version = t.magisk_version,
+                .guest_observed_ms = 500u,
+            };
+        };
+        REQUIRE(ctrl.start_enable(std::move(req)));
+        REQUIRE(wait_controller_idle(ctrl));
+        CHECK(saw_checking_runtime.load(std::memory_order_acquire));
+        CHECK(ctrl.status().error_code == RootErrorCode::None);
+        const auto insp = store.inspect(inst->instance_uuid);
+        REQUIRE(insp.has_value());
+        CHECK(insp->selected_mode == RootMode::Developer);
+        CHECK_FALSE(insp->pending_generation.has_value());
+        CHECK(insp->committed_generation.has_value());
+    }
+
+    // 4. force_stock_offline=true boots Stock over corrupt .developer/ metadata without wiping it,
+    //    and fails StockMissing without recreating deleted Stock userdata.ext4.img.
+    const auto op_path = mgr.developer_instance_dir(inst->instance_uuid) / "operation.json";
+    {
+        const std::vector<uint8_t> corrupt = {'{', 'b', 'a', 'd'};
+        write_bytes(op_path, corrupt);
+        auto stock_ok = prepare_verified_managed_boot_artifacts(
+            store, mgr, inst->id, stock_stage, dev_stage, kernel_path, nullptr, true);
+        REQUIRE(stock_ok.has_value());
+        CHECK(stock_ok->mode == RootMode::Stock);
+        CHECK(std::filesystem::is_regular_file(op_path));
+    }
+    const auto stock_ud_path = mgr.userdata_path(inst->id);
+    std::error_code rm_ec;
+    std::filesystem::remove(stock_ud_path, rm_ec);
+    REQUIRE_FALSE(std::filesystem::exists(stock_ud_path));
+    auto missing = prepare_verified_managed_boot_artifacts(
+        store, mgr, inst->id, stock_stage, dev_stage, kernel_path, nullptr, true);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().code == RootErrorCode::StockMissing);
+    CHECK_FALSE(std::filesystem::exists(stock_ud_path));
+}
+
+TEST_CASE(
+    "RootActivationController start_enable reconciles cleanly when launch_pending is cancelled",
+    "[root_controller][phase7b8]") {
+    using namespace qiv::app;
+
+    TempDir tmp("qiv_root_cancel_reconcile");
+    const auto stock_stage = tmp.path / "stage" / "aosp16";
+    const auto dev_stage = resolve_developer_stage_dir(stock_stage);
+    const auto kernel_path = tmp.path / "bzImage";
+    const auto instances_dir = tmp.path / "instances";
+    const auto cache_dir = tmp.path / "cache";
+
+    const auto bz_bytes = make_pattern(2048u, 0x31u);
+    const auto stock_sys = make_pattern(4096u, 0x32u);
+    const auto stock_ven = make_pattern(4096u, 0x33u);
+    const auto stock_rd = make_pattern(1024u, 0x34u);
+    const auto stock_ud = make_pattern(8192u, 0x35u);
+    const auto dev_sys = make_pattern(4096u, 0x36u);
+    const auto dev_ven = make_pattern(4096u, 0x37u);
+    const auto dev_pristine_rd = make_pattern(1024u, 0x38u);
+    const auto dev_derived_rd = make_pattern(1536u, 0x39u);
+
+    write_bytes(kernel_path, bz_bytes);
+    write_bytes(stock_stage / "system.erofs.img", stock_sys);
+    write_bytes(stock_stage / "vendor.erofs.img", stock_ven);
+    write_bytes(stock_stage / "android-ramdisk.cpio.gz", stock_rd);
+    write_bytes(stock_stage / "userdata.ext4.img", stock_ud);
+    write_bytes(stock_stage / "userdata.clean.ext4.img", stock_ud);
+    write_bytes(dev_stage / "system.erofs.img", dev_sys);
+    write_bytes(dev_stage / "vendor.erofs.img", dev_ven);
+    write_bytes(dev_stage / "android-ramdisk.cpio.gz", dev_pristine_rd);
+
+    const auto apk = build_minimal_valid_magisk_apk();
+    const auto apk_path = cache_dir / "magisk.apk";
+    write_bytes(apk_path, apk.bytes);
+
+    InstanceManager mgr(instances_dir);
+    auto inst = mgr.create_instance("Cancel Test", stock_stage / "userdata.ext4.img");
+    REQUIRE(inst.has_value());
+
+    RootTupleEntry tuple{};
+    tuple.tuple_id = "cancel-tuple";
+    tuple.host_commit = "8c96fec";
+    tuple.abi = "x86_64";
+    tuple.kernel_sha256 = sha256_hex(bz_bytes);
+    tuple.system_sha256 = sha256_hex(dev_sys);
+    tuple.vendor_sha256 = sha256_hex(dev_ven);
+    tuple.pristine_ramdisk_sha256 = sha256_hex(dev_pristine_rd);
+    tuple.userdata_template_sha256 = sha256_hex(stock_ud);
+    tuple.derived_ramdisk_sha256 = sha256_hex(dev_derived_rd);
+    tuple.magisk_version = "31.1";
+    tuple.magisk_version_code = 31100u;
+    tuple.magisk_url = "https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk";
+    tuple.magisk_apk_sha256 = apk.apk_sha256;
+    tuple.magisk_signer_sha256 = apk.signer_sha256;
+    tuple.magisk_expected_bytes = static_cast<uint64_t>(apk.bytes.size());
+
+    RootWorkspaceStore store(mgr.developer_root());
+    std::atomic<bool> entered_launch{false};
+    RootActivationController ctrl;
+    RootActivationController::EnableRequest req{};
+    req.store = &store;
+    req.mgr = &mgr;
+    req.instance_id = inst->id;
+    req.stock_stage_dir = stock_stage;
+    req.dev_stage_dir = dev_stage;
+    req.kernel_path = kernel_path;
+    req.cache_dir = cache_dir;
+    req.tuple = tuple;
+    req.child_commits_candidate = true;
+    req.download_magisk = [apk_path](
+                              const RootTupleEntry&,
+                              const std::filesystem::path&,
+                              const std::atomic<bool>&,
+                              std::function<void(uint64_t, uint64_t)>)
+        -> std::expected<std::filesystem::path, std::string> {
+        return apk_path;
+    };
+    req.derive_ramdisk = [dev_derived_rd](
+                             const std::filesystem::path&,
+                             const std::filesystem::path&,
+                             const std::filesystem::path& out_rd,
+                             const RootTupleEntry&,
+                             const std::atomic<bool>&)
+        -> std::expected<std::filesystem::path, std::string> {
+        if (!write_bytes_plain(out_rd, dev_derived_rd)) {
+            return std::unexpected("failed writing derived ramdisk");
+        }
+        return out_rd;
+    };
+    req.launch_pending = [&](const std::string&,
+                             const RootTupleEntry&,
+                             const std::atomic<bool>& cancel,
+                             const std::function<void()>&)
+        -> std::expected<RootProbeObservation, std::string> {
+        entered_launch.store(true, std::memory_order_release);
+        while (!cancel.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return std::unexpected("cancelled");
+    };
+
+    REQUIRE(ctrl.start_enable(std::move(req)));
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!entered_launch.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(entered_launch.load(std::memory_order_acquire));
+    ctrl.request_cancel();
+    REQUIRE(wait_controller_idle(ctrl));
+    CHECK(ctrl.status().error_code == RootErrorCode::None);
+    const auto insp = store.inspect(inst->instance_uuid);
+    REQUIRE(insp.has_value());
+    CHECK(insp->selected_mode == RootMode::Stock);
+    CHECK_FALSE(insp->pending_generation.has_value());
+}

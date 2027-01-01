@@ -81,7 +81,8 @@ struct VerifiedManagedBootArtifacts {
         const std::filesystem::path& dev_stage_dir,
         const std::filesystem::path& kernel_path,
         const RootTupleEntry* approved_tuple,
-        bool force_stock_offline);
+        bool force_stock_offline,
+        std::string_view pending_activation_boot_id = {});
 
 [[nodiscard]] std::filesystem::path resolve_developer_stage_dir(
     const std::filesystem::path& stock_stage_dir);
@@ -114,6 +115,11 @@ public:
         const std::string& boot_id,
         const RootTupleEntry& tuple,
         const std::atomic<bool>& cancel)>;
+    using LaunchPendingCallback = std::function<std::expected<RootProbeObservation, std::string>(
+        const std::string& boot_id,
+        const RootTupleEntry& tuple,
+        const std::atomic<bool>& cancel,
+        const std::function<void()>& on_checking_runtime)>;
 
     struct EnableRequest {
         RootWorkspaceStore* store = nullptr;
@@ -125,10 +131,12 @@ public:
         std::filesystem::path cache_dir;
         RootTupleEntry tuple{};
         uint32_t stop_timeout_ms = 15000u;
+        bool child_commits_candidate = false;
         StopSessionCallback stop_session;
         DownloadMagiskCallback download_magisk;
         DeriveRamdiskCallback derive_ramdisk;
         StartAndProbeCallback start_and_probe;
+        LaunchPendingCallback launch_pending;
     };
 
     struct ReturnToStockRequest {
