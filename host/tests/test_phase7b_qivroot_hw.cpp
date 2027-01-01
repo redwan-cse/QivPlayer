@@ -219,28 +219,64 @@ std::string to_lower_ascii(std::string_view sv) {
     return out;
 }
 
-size_t count_nonempty_lines(std::string_view s) noexcept {
-    size_t count = 0u;
+bool is_qiv_avc_line(std::string_view line) noexcept {
+    if (line.find("avc: denied") == std::string_view::npos) {
+        return false;
+    }
+    static constexpr std::array<std::string_view, 9> kNeedles = {
+        "qiv_",
+        "vendor_qiv_",
+        "berberis",
+        "hal_sensors",
+        "hal_camera",
+        "mediaswcodec",
+        "gpuservice",
+        "isolated_app",
+        "webview_zygote",
+    };
+    for (std::string_view needle : kNeedles) {
+        if (line.find(needle) != std::string_view::npos) {
+            return true;
+        }
+    }
+    const size_t hal_pos = line.find("hal_");
+    return hal_pos != std::string_view::npos &&
+           line.find("_qiv", hal_pos + 4u) != std::string_view::npos;
+}
+
+struct DmesgAudit {
+    size_t permissive_count = 0u;
+    size_t qiv_avc_count = 0u;
+    std::string permissive_lines;
+    std::string qiv_avc_lines;
+};
+
+DmesgAudit audit_dmesg(std::string_view text) {
+    DmesgAudit audit{};
     size_t pos = 0u;
-    while (pos < s.size()) {
-        const size_t nl = s.find('\n', pos);
-        const size_t end = (nl == std::string_view::npos) ? s.size() : nl;
-        std::string_view line = s.substr(pos, end - pos);
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+    while (pos < text.size()) {
+        const size_t nl = text.find('\n', pos);
+        const size_t end = (nl == std::string_view::npos) ? text.size() : nl;
+        std::string_view line = text.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') {
             line.remove_suffix(1u);
         }
-        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
-            line.remove_prefix(1u);
+        if (line.find("permissive=1") != std::string_view::npos) {
+            ++audit.permissive_count;
+            audit.permissive_lines.append(line);
+            audit.permissive_lines.push_back('\n');
         }
-        if (!line.empty()) {
-            ++count;
+        if (is_qiv_avc_line(line)) {
+            ++audit.qiv_avc_count;
+            audit.qiv_avc_lines.append(line);
+            audit.qiv_avc_lines.push_back('\n');
         }
         if (nl == std::string_view::npos) {
             break;
         }
         pos = nl + 1u;
     }
-    return count;
+    return audit;
 }
 
 uint64_t ft_to_u64(const FILETIME& ft) noexcept {
@@ -600,6 +636,7 @@ TEST_CASE(
 
     const auto selinux_file_res = adb_shell_a(L"cat /sys/fs/selinux/enforce");
     REQUIRE(selinux_file_res.has_value());
+    REQUIRE(selinux_file_res->exit_code == 0);
     REQUIRE(trim_str(selinux_file_res->stdout_text) == "1");
 
     const auto adb_secure_res = adb_shell_a(L"getprop ro.adb.secure");
@@ -706,10 +743,12 @@ TEST_CASE(
     REQUIRE(connect_supervisor_shell(*sup_a, kAdbPort, serial_id, adb_diag, adb_ctrl));
     const auto build_type_res = adb_shell_a(L"getprop ro.build.type");
     REQUIRE(build_type_res.has_value());
+    REQUIRE(build_type_res->exit_code == 0);
     const std::string build_type = trim_str(build_type_res->stdout_text);
 
     size_t permissive_lines = 0u;
     size_t qiv_avc_lines = 0u;
+    size_t dmesg_bytes = 0u;
     if (build_type != "user") {
         const std::array<std::wstring_view, 1> root_args{L"root"};
         const auto root_res = sup_a->run_for_device(kAdbPort, root_args, 10000u);
@@ -717,24 +756,25 @@ TEST_CASE(
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         REQUIRE(connect_supervisor_shell(*sup_a, kAdbPort, serial_id, adb_diag, adb_ctrl));
 
-        const auto dmesg_probe = adb_shell_a(L"dmesg >/dev/null && echo DMESG_OK", 10000u);
-        REQUIRE(dmesg_probe.has_value());
-        INFO("dmesg_probe=" << dmesg_probe->stdout_text << " err=" << dmesg_probe->stderr_text);
-        REQUIRE(dmesg_probe->stdout_text.find("DMESG_OK") != std::string::npos);
+        static constexpr size_t kMaxDmesgBytes = 4u * 1024u * 1024u;
+        const std::array<std::wstring_view, 2> dmesg_args{L"shell", L"dmesg"};
+        const auto dmesg_res = sup_a->run_for_device(kAdbPort, dmesg_args, 15000u, kMaxDmesgBytes);
+        REQUIRE(dmesg_res.has_value());
+        INFO("dmesg_rc=" << dmesg_res->exit_code << " timed_out=" << dmesg_res->timed_out
+                         << " bytes=" << dmesg_res->stdout_text.size()
+                         << " err=" << dmesg_res->stderr_text);
+        REQUIRE_FALSE(dmesg_res->timed_out);
+        REQUIRE(dmesg_res->exit_code == 0);
+        REQUIRE_FALSE(dmesg_res->stdout_text.empty());
+        REQUIRE(dmesg_res->stdout_text.size() < kMaxDmesgBytes);
+        dmesg_bytes = dmesg_res->stdout_text.size();
 
-        const auto perm_res = adb_shell_a(L"dmesg | grep 'permissive=1' || true", 10000u);
-        REQUIRE(perm_res.has_value());
-        INFO("permissive_avcs=" << perm_res->stdout_text);
-        permissive_lines = count_nonempty_lines(perm_res->stdout_text);
+        const DmesgAudit audit = audit_dmesg(dmesg_res->stdout_text);
+        permissive_lines = audit.permissive_count;
+        qiv_avc_lines = audit.qiv_avc_count;
+        INFO("permissive_avcs=" << audit.permissive_lines);
         REQUIRE(permissive_lines == 0u);
-
-        const auto avc_res = adb_shell_a(
-            L"dmesg | grep 'avc: denied' | "
-            L"grep -E 'qiv_|vendor_qiv_|berberis|hal_.*_qiv|hal_sensors|hal_camera|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true",
-            10000u);
-        REQUIRE(avc_res.has_value());
-        INFO("qiv_avcs=" << avc_res->stdout_text);
-        qiv_avc_lines = count_nonempty_lines(avc_res->stdout_text);
+        INFO("qiv_avcs=" << audit.qiv_avc_lines);
         REQUIRE(qiv_avc_lines == 0u);
     }
 
@@ -784,11 +824,12 @@ TEST_CASE(
 
     std::printf(
         "[Phase 7B.8A Stock Control] userdata=%s getenforce=%s ro.adb.secure=%s "
-        "permissive=%zu qiv_avcs=%zu neg_sup_b=%s idle_cpu=%.3f%% hlt=%llu "
+        "dmesg_bytes=%zu permissive=%zu qiv_avcs=%zu neg_sup_b=%s idle_cpu=%.3f%% hlt=%llu "
         "cpu_readbacks=%llu stop_ms=%.1f orphan_adb=0\n",
         userdata_src.filename().string().c_str(),
         enforce_str.c_str(),
         adb_secure_str.c_str(),
+        dmesg_bytes,
         permissive_lines,
         qiv_avc_lines,
         neg_result_summary.c_str(),
