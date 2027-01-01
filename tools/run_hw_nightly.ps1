@@ -343,17 +343,26 @@ try {
     foreach ($filter in $filters) {
         $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
         $junit = Join-Path $LogRoot "nightly-$stamp-$slug.xml"
-        if (Test-Path -LiteralPath $junit) { Remove-Item -LiteralPath $junit -Force }
+        $filterOut = Join-Path $LogRoot "nightly-$stamp-$slug.out.log"
+        $filterErr = Join-Path $LogRoot "nightly-$stamp-$slug.err.log"
+        if (Test-Path -LiteralPath $junit) { Remove-Item -LiteralPath $junit -Force -ErrorAction SilentlyContinue }
 
         Add-Content -LiteralPath $log -Value "=== $filter ==="
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            & $exe $filter -r console -r "junit::out=$junit" 2>&1 | Out-File -FilePath $log -Append -Encoding utf8
-            $rc = $LASTEXITCODE
-        }
-        finally {
-            $ErrorActionPreference = $prevEap
+        # Use Start-Process with file redirection instead of a PowerShell pipeline so a detached
+        # adb fork-server spawned by a child test cannot hold a stdout pipe open and hang the runner.
+        $argList = @("`"$filter`"", '-r', 'console', '-r', "`"junit::out=$junit`"")
+        $proc = Start-Process -FilePath $exe -ArgumentList $argList `
+            -RedirectStandardOutput $filterOut -RedirectStandardError $filterErr `
+            -NoNewWindow -Wait -PassThru
+        $rc = $proc.ExitCode
+        foreach ($part in @($filterOut, $filterErr)) {
+            if (Test-Path -LiteralPath $part) {
+                $chunk = Get-Content -Raw -LiteralPath $part -ErrorAction SilentlyContinue
+                if (-not [string]::IsNullOrEmpty($chunk)) {
+                    Add-Content -LiteralPath $log -Value $chunk
+                }
+                Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+            }
         }
 
         $gateOk = $false
