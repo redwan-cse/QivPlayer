@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Strictly standalone G0 disposable lab fixtures.
+// Never add QivRootProbeA or QivRootProbeB to PRODUCT_PACKAGES or PRODUCT_PACKAGES_DEBUG.
+android_app {
+    name: "QivRootProbeA",
+    srcs: ["src/**/*.java"],
+    manifest: "AndroidManifest.a.xml",
+    sdk_version: "current",
+}
+
+android_app {
+    name: "QivRootProbeB",
+    srcs: ["src/**/*.java"],
+    manifest: "AndroidManifest.b.xml",
+    sdk_version: "current",
+}
