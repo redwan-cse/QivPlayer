@@ -25,6 +25,7 @@ enum class NetMode : uint8_t {
 
 struct InstanceConfig {
     std::string id = "default";
+    std::string instance_uuid;
     std::string name = "QivPlayer (Default)";
     AndroidProfile profile = AndroidProfile::Desktop;
     uint32_t vcpu_count = 4u;
@@ -139,6 +140,18 @@ void sanitize_gnss_config(InstanceConfig& cfg);
 // Validates instance ID directory name: 1..48 chars strictly in [a-z0-9_-], no path traversal.
 [[nodiscard]] bool is_valid_instance_id(std::string_view id) noexcept;
 
+// Validates strict lowercase RFC 4122 UUIDv4 (8-4-4-4-12 with version '4' and variant [89ab]).
+[[nodiscard]] bool is_valid_instance_uuid(std::string_view uuid) noexcept;
+
+// Generates a random lowercase RFC 4122 UUIDv4 using BCryptGenRandom.
+[[nodiscard]] std::string generate_instance_uuid();
+
+// Returns true when Win32 GetFileAttributesW results imply a developer workspace directory
+// or reparse point is present, failing closed on any error other than explicit non-existence.
+[[nodiscard]] bool win32_attr_implies_workspace_present(
+    DWORD attrs,
+    DWORD last_error) noexcept;
+
 // Generates realistic persisted home-router SSID (e.g. "Tenda_092f08c1f0ea", "TP-Link_5G_a4f2c1").
 [[nodiscard]] std::string generate_realistic_router_ssid();
 
@@ -212,7 +225,11 @@ struct StorageSizeInfo {
 class InstanceLock {
 public:
     InstanceLock() = default;
-    explicit InstanceLock(HANDLE handle, std::filesystem::path lock_path) noexcept;
+    explicit InstanceLock(
+        HANDLE handle,
+        std::filesystem::path lock_path,
+        std::string instance_id = {},
+        std::string instance_uuid = {}) noexcept;
     ~InstanceLock();
 
     InstanceLock(InstanceLock&& other) noexcept;
@@ -223,11 +240,16 @@ public:
     [[nodiscard]] bool valid() const noexcept {
         return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
     }
+    [[nodiscard]] std::string_view instance_id() const noexcept { return instance_id_; }
+    [[nodiscard]] std::string_view instance_uuid() const noexcept { return instance_uuid_; }
+    [[nodiscard]] const std::filesystem::path& lock_path() const noexcept { return lock_path_; }
     void release() noexcept;
 
 private:
     HANDLE handle_ = INVALID_HANDLE_VALUE;
     std::filesystem::path lock_path_;
+    std::string instance_id_;
+    std::string instance_uuid_;
 };
 
 // RAII Win32 named event allowing Device Manager (or another QivPlayer process) to request
@@ -261,6 +283,9 @@ public:
     [[nodiscard]] std::filesystem::path userdata_path(std::string_view id) const;
     [[nodiscard]] std::filesystem::path lock_path(std::string_view id) const;
     [[nodiscard]] std::filesystem::path thumbnail_path(std::string_view id) const;
+    [[nodiscard]] std::filesystem::path developer_root() const;
+    [[nodiscard]] std::filesystem::path developer_instance_dir(std::string_view instance_uuid) const;
+    [[nodiscard]] bool has_developer_workspace(std::string_view instance_uuid) const noexcept;
 
     [[nodiscard]] std::expected<InstanceConfig, std::string> ensure_default_instance(
         const std::filesystem::path& template_userdata,
@@ -284,6 +309,8 @@ public:
     [[nodiscard]] std::expected<void, std::string> delete_instance(std::string_view id);
 
     [[nodiscard]] std::expected<InstanceConfig, std::string> load_instance(std::string_view id) const;
+    [[nodiscard]] std::expected<InstanceConfig, std::string> load_stock_instance_strict(
+        std::string_view id) const;
     [[nodiscard]] std::expected<void, std::string> save_instance(const InstanceConfig& cfg) const;
     [[nodiscard]] std::vector<InstanceConfig> list_instances() const;
     [[nodiscard]] std::string resolve_preferred_instance_id() const;

@@ -947,5 +947,10 @@ python3 "${REPO_ROOT}/tools/write_image_manifest.py" \
     "${DEV_CERTS_ARGS[@]}" \
     --verified-boot "off"
 
+if [[ "${QIV_EXPORT_CLEAN_USERDATA:-0}" == "1" ]]; then
+    echo "[QivPlayer AOSP Build] Exporting clean unbooted userdata.clean.ext4.img to ${STAGE_DIR}..."
+    bash "${REPO_ROOT}/tools/export_clean_userdata.sh" --aosp-out "${OUT_PROD}" "${STAGE_DIR}"
+fi
+
 echo "[QivPlayer AOSP Build] Staged artifacts:"
 ls -lh "${STAGE_DIR}"

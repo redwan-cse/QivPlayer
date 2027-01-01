@@ -40,6 +40,7 @@ struct VmConfig {
     uint64_t initial_ram_bytes = 256ULL << 20;
     uint64_t max_ram_bytes = 2ULL << 30;
     std::function<void(uint8_t)> serial_tx_cb;
+    VerifiedLoader* verified_loader = nullptr;
 };
 
 struct RawGuestConfig {

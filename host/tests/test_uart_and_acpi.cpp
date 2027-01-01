@@ -3,11 +3,13 @@
 
 #include <qiv/abi/qiv_bus_abi.h>
 #include "vmm/acpi_tables.hpp"
+#include "vmm/boot_memory.hpp"
 #include "vmm/io_bus.hpp"
 #include "vmm/ioapic.hpp"
 #include "vmm/linux_boot_loader.hpp"
 #include "vmm/serial_uart.hpp"
 #include "vmm/slab_allocator.hpp"
+#include "vmm/vm.hpp"
 #include "vmm/whpx_partition.hpp"
 
 #include <array>
@@ -453,4 +455,104 @@ TEST_CASE("IoBus traps x86 0x64/0xCF9 guest reboot and ACPI PM1a 0x604 poweroff 
     val = 0x2000u;
     bus.dispatch_io_port(0x0604u, true, 2u, val);
     REQUIRE(poweroff_hits == 1);
+}
+
+TEST_CASE("BootMemory loads ACPI and Linux bootstrap tables without WHPX", "[vmm][boot_memory][phase7b8]") {
+    struct RamBuf {
+        std::vector<std::byte> bytes;
+        static bool write(void* ctx, uint64_t gpa, std::span<const std::byte> data) noexcept {
+            auto* self = static_cast<RamBuf*>(ctx);
+            if (self == nullptr || gpa > self->bytes.size() || data.size() > (self->bytes.size() - gpa)) {
+                return false;
+            }
+            if (!data.empty()) {
+                std::memcpy(self->bytes.data() + gpa, data.data(), data.size());
+            }
+            return true;
+        }
+    };
+
+    RamBuf ram{std::vector<std::byte>(16ULL << 20, std::byte{0})};
+    qiv::vmm::BootMemory mem(&ram, &RamBuf::write);
+    REQUIRE(mem.valid());
+
+    qiv::vmm::BootMemory invalid_mem(nullptr, nullptr);
+    REQUIRE_FALSE(invalid_mem.valid());
+    const std::array<std::byte, 1> one{std::byte{0xAA}};
+    REQUIRE_FALSE(invalid_mem.write_gpa(0ULL, one));
+
+    const auto rsdp_res = qiv::vmm::write_minimal_acpi_tables(mem, 2u);
+    INFO((rsdp_res.has_value() ? std::string("OK") : rsdp_res.error()));
+    REQUIRE(rsdp_res.has_value());
+    REQUIRE(*rsdp_res == QIV_GPA_ACPI_RSDP);
+
+    const std::span<const std::byte> rsdp(ram.bytes.data() + QIV_GPA_ACPI_RSDP, 36u);
+    REQUIRE(std::memcmp(rsdp.data(), "RSD PTR ", 8) == 0);
+    REQUIRE(acpi_checksum(rsdp.first(20u)) == 0);
+    REQUIRE(acpi_checksum(rsdp) == 0);
+
+    const auto gdt_res = qiv::vmm::write_long_mode_bootstrap_tables(mem);
+    INFO((gdt_res.has_value() ? std::string("OK") : gdt_res.error()));
+    REQUIRE(gdt_res.has_value());
+    REQUIRE(*gdt_res == 47u);
+
+    const std::span<const std::byte> gdt(ram.bytes.data() + QIV_GPA_GDT, 48u);
+    REQUIRE(read_le<uint64_t>(gdt, 16u) == 0x00AF9A000000FFFFULL); // __BOOT_CS
+    REQUIRE(read_le<uint64_t>(gdt, 24u) == 0x00CF92000000FFFFULL); // __BOOT_DS
+
+    const std::span<const std::byte> pml4(ram.bytes.data() + QIV_GPA_PAGE_TABLES, 8u);
+    REQUIRE(read_le<uint64_t>(pml4, 0u) == ((QIV_GPA_PAGE_TABLES + 0x1000ULL) | 0x03ULL));
+
+    const std::span<const std::byte> pdpt(ram.bytes.data() + QIV_GPA_PAGE_TABLES + 0x1000ULL, 32u);
+    REQUIRE(read_le<uint64_t>(pdpt, 0u) == ((QIV_GPA_PAGE_TABLES + 0x2000ULL) | 0x03ULL));
+    REQUIRE(read_le<uint64_t>(pdpt, 24u) == ((QIV_GPA_PAGE_TABLES + 0x5000ULL) | 0x03ULL));
+
+    // Verify overflow-safe initramfs window ceiling: min(committed_ram_bytes, 3 GiB) - 64 MiB.
+    constexpr uint8_t kSetupSects = 4;
+    constexpr size_t kPayloadOffset = (kSetupSects + 1) * 512;
+    std::vector<std::byte> synth(kPayloadOffset + 4096, std::byte{0});
+    synth[0x01F1] = static_cast<std::byte>(kSetupSects);
+    synth[0x0201] = static_cast<std::byte>(0x66);
+    const uint32_t hdrs = 0x53726448u;
+    const uint16_t proto = 0x020Fu;
+    std::memcpy(synth.data() + 0x0202, &hdrs, sizeof(hdrs));
+    std::memcpy(synth.data() + 0x0206, &proto, sizeof(proto));
+    synth[0x0234] = static_cast<std::byte>(1);
+    synth[kPayloadOffset + 0x200] = static_cast<std::byte>(0x90);
+
+    // At exactly 64 MiB committed RAM, even a 1-byte initramfs must be rejected.
+    REQUIRE_FALSE(qiv::vmm::load_linux_64bit_from_bytes(
+        mem, synth, one, "console=ttyS0", 2u, 64ULL << 20).has_value());
+
+    // At 64 MiB + 4096 bytes committed RAM, a 4097-byte initramfs (1 byte too large) must be rejected.
+    std::vector<std::byte> too_big_initrd(4097u, std::byte{0x42});
+    REQUIRE_FALSE(qiv::vmm::load_linux_64bit_from_bytes(
+        mem, synth, too_big_initrd, "console=ttyS0", 2u, (64ULL << 20) + 4096ULL).has_value());
+}
+
+TEST_CASE("Vm::create_and_load invokes verified_loader without opening disk paths", "[vmm][hw][phase7b8]") {
+    struct StubLoader final : qiv::vmm::VerifiedLoader {
+        bool called = false;
+        bool mem_valid = false;
+        std::expected<qiv::vmm::LinuxBootResult, std::string> load(qiv::vmm::BootMemory mem) override {
+            called = true;
+            mem_valid = mem.valid();
+            return std::unexpected("stub-verified-loader-invoked");
+        }
+    };
+
+    StubLoader loader;
+    qiv::vmm::VmConfig cfg{};
+    cfg.bzimage_path = "Z:/nonexistent/should_never_be_opened_bzImage";
+    cfg.initramfs_path = "Z:/nonexistent/should_never_be_opened_initramfs";
+    cfg.vcpu_count = 1;
+    cfg.initial_ram_bytes = 64ULL << 20;
+    cfg.max_ram_bytes = 64ULL << 20;
+    cfg.verified_loader = &loader;
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(cfg);
+    REQUIRE_FALSE(vm_res.has_value());
+    REQUIRE(loader.called);
+    REQUIRE(loader.mem_valid);
+    REQUIRE(vm_res.error() == "stub-verified-loader-invoked");
 }

@@ -51,11 +51,15 @@ add_executable(qiv_host_tests
     test_phase7b_gnss.cpp
     test_phase7b_hal_realism.cpp
     test_phase7b_hw.cpp
+    test_phase7b_qivroot_hw.cpp
     test_qiv_video.cpp
     test_gpu_worker_ipc.cpp
     test_gpu_worker_hw.cpp
     test_image_manifest.cpp
     test_instance_manager.cpp
+    test_private_adb_supervisor.cpp
+    test_root_workspace.cpp
+    test_root_catalog.cpp
     test_gms_installer.cpp
     test_map_geo_client.cpp
     test_apk_bundle.cpp

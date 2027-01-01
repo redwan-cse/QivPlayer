@@ -15,8 +15,51 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace qiv::devices {
+
+[[nodiscard]] inline bool is_valid_win32_handle(HANDLE handle) noexcept {
+    return handle != nullptr && handle != INVALID_HANDLE_VALUE;
+}
+
+// Move-only RAII wrapper for Win32 disk handles. Safely ignores both nullptr and INVALID_HANDLE_VALUE.
+class DiskHandle {
+public:
+    DiskHandle() noexcept = default;
+    explicit DiskHandle(HANDLE handle) noexcept : handle_(handle) {}
+    ~DiskHandle() noexcept { reset(); }
+
+    DiskHandle(const DiskHandle&) = delete;
+    DiskHandle& operator=(const DiskHandle&) = delete;
+
+    DiskHandle(DiskHandle&& other) noexcept
+        : handle_(std::exchange(other.handle_, INVALID_HANDLE_VALUE)) {}
+
+    DiskHandle& operator=(DiskHandle&& other) noexcept {
+        if (this != &other) {
+            reset(other.release());
+        }
+        return *this;
+    }
+
+    [[nodiscard]] bool valid() const noexcept { return is_valid_win32_handle(handle_); }
+    [[nodiscard]] HANDLE get() const noexcept { return handle_; }
+
+    [[nodiscard]] HANDLE release() noexcept {
+        return std::exchange(handle_, INVALID_HANDLE_VALUE);
+    }
+
+    void reset(HANDLE handle = INVALID_HANDLE_VALUE) noexcept {
+        const HANDLE prev = std::exchange(handle_, handle);
+        if (prev != handle && is_valid_win32_handle(prev)) {
+            CloseHandle(prev);
+        }
+    }
+
+private:
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
 
 struct QivBlkConfigOptions {
     std::filesystem::path image_path;
@@ -41,6 +84,16 @@ public:
     QivBlkDevice& operator=(const QivBlkDevice&) = delete;
     QivBlkDevice(QivBlkDevice&&) = delete;
     QivBlkDevice& operator=(QivBlkDevice&&) = delete;
+
+    // Adopts an already-opened, FILE_FLAG_OVERLAPPED disk handle without re-opening by path.
+    [[nodiscard]] static std::expected<std::unique_ptr<QivBlkDevice>, std::string> adopt(
+        DiskHandle handle,
+        bool read_only);
+
+    // Registers this adopted device on QivBus and initializes its SPSC rings (rejects double-attach).
+    [[nodiscard]] std::expected<void, std::string> attach(
+        qiv::vmm::QivBus& bus,
+        qiv::vmm::SlabAllocator& slabs);
 
     [[nodiscard]] static std::expected<std::unique_ptr<QivBlkDevice>, std::string> create(
         qiv::vmm::QivBus& bus,
@@ -73,7 +126,7 @@ private:
     qiv::vmm::SlabAllocator* slabs_ = nullptr;
     qiv::vmm::QivBusAllocation alloc_{};
 
-    HANDLE file_handle_ = INVALID_HANDLE_VALUE;
+    DiskHandle file_handle_;
     HANDLE iocp_ = nullptr;
     HANDLE stop_event_ = nullptr;
 

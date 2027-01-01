@@ -9,14 +9,18 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 namespace qiv::app {
+
+class PrivateAdbSupervisor;
 
 struct AppTabEntry {
     int32_t task_id = -1;
@@ -46,17 +50,20 @@ struct AppTabEntry {
 [[nodiscard]] std::filesystem::path find_host_adb_executable();
 
 // Zero-idle-CPU event-driven observer & async controller for desktop Full-App Tabs.
-// Blocks inside `adb -s 127.0.0.1:<port> shell logcat -b events` (0.0% idle CPU) with
-// debounced snapshots and input-triggered fallback if the event stream exits.
+// Blocks inside `adb -H 127.0.0.1 -P <private_port> -s 127.0.0.1:<port> shell logcat -b events`
+// (0.0% idle CPU) with debounced snapshots and input-triggered fallback if the event stream exits.
 class AppTabBridge {
 public:
-    AppTabBridge() = default;
+    AppTabBridge();
     ~AppTabBridge();
 
     AppTabBridge(const AppTabBridge&) = delete;
     AppTabBridge& operator=(const AppTabBridge&) = delete;
 
-    void start(uint16_t adb_port, std::filesystem::path adb_exe = {});
+    void start(
+        uint16_t adb_port,
+        std::filesystem::path adb_exe = {},
+        const PrivateAdbSupervisor* supervisor = nullptr);
     void stop() noexcept;
 
     // Notifies fallback refresh path on user pointer/key release (only schedules when logcat stream inactive).
@@ -89,7 +96,14 @@ private:
     void event_loop();
     void action_loop();
     void perform_snapshot_refresh();
-    bool run_adb_capture(const std::wstring& args, std::string& out, uint32_t timeout_ms);
+    bool run_adb_server_capture(
+        std::span<const std::wstring_view> args,
+        std::string& out,
+        uint32_t timeout_ms);
+    bool run_adb_device_capture(
+        std::span<const std::wstring_view> args,
+        std::string& out,
+        uint32_t timeout_ms);
     void schedule_refresh_locked(std::chrono::milliseconds delay);
     void terminate_logcat_child() noexcept;
 
@@ -114,6 +128,9 @@ private:
 
     uint16_t adb_port_ = 0u;
     std::filesystem::path adb_exe_;
+    std::filesystem::path owned_temp_dir_;
+    std::unique_ptr<PrivateAdbSupervisor> owned_supervisor_;
+    const PrivateAdbSupervisor* active_supervisor_ = nullptr;
     std::wstring serial_;
     std::thread event_thread_;
     std::thread action_thread_;

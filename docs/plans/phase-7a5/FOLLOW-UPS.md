@@ -86,7 +86,8 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     During `S3.5a` testing on a virgin `userdata.ext4.img`, `adb connect` before `adbd` finished starting
     cached an `offline` transport in host `adb` server until `adb disconnect` cleared it, and virgin
     `.capex` decompression on slow profiles can exceed the current 30 s retry budget. Add `adb disconnect`
-    before retry and widen the virgin-boot connect window (deferred out of W3 to keep scope closed).
+    before retry and widen the virgin-boot connect window (also tracked alongside unified private
+    loopback ADB server supervision in Phase 7B.8; see `docs/plans/phase-7b/7B8-QIVROOT-WORKSTREAM.md`).
 21. **[DONE in Phase 7B.6A] Runtime `QivHostRingIOStream::writeFully` holding `backend_.angle_mutex_`.**
     Bounded `QivHostRingIOStream::writeFully()` with a `2000 ms` backpressure timeout and moved the
     entire ANGLE/Vulkan stack into out-of-process `qiv_gpu_worker.exe` (item 1). Verified live by

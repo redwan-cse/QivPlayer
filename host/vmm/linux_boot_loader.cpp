@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <vector>
 
 namespace qiv::vmm {
@@ -22,6 +23,10 @@ static_assert(QIV_GPA_CMDLINE + 0x1000ULL <= QIV_GPA_PAGE_TABLES,
               "cmdline must not overlap page tables");
 static_assert(QIV_GPA_PAGE_TABLES + 6ULL * 0x1000ULL <= 0x0009FC00ULL,
               "page tables must stay below EBDA/ACPI reserved region");
+static_assert(QIV_GPA_INITRAMFS == (64ULL << 20),
+              "initramfs GPA expected at 64 MiB");
+static_assert(QIV_GPA_LOW_RAM_LIMIT == (3ULL << 30),
+              "low RAM ceiling expected at 3 GiB");
 
 constexpr uint32_t kLinuxHeaderMagic = 0x53726448u; // "HdrS"
 constexpr uint16_t kMinBootProtocol = 0x020Cu;      // 2.12+
@@ -60,7 +65,10 @@ std::expected<std::vector<std::byte>, std::string> read_file_bytes(const std::fi
 
 } // namespace
 
-std::expected<uint16_t, std::string> write_long_mode_bootstrap_tables(SlabAllocator& mem) {
+std::expected<uint16_t, std::string> write_long_mode_bootstrap_tables(BootMemory mem) {
+    if (!mem.valid()) {
+        return std::unexpected("write_long_mode_bootstrap_tables: invalid BootMemory");
+    }
     // 1. Minimal GDT at QIV_GPA_GDT (0x1000):
     //    0x00: Null
     //    0x08: Null/Reserved
@@ -131,13 +139,20 @@ std::expected<uint16_t, std::string> write_long_mode_bootstrap_tables(SlabAlloca
     return static_cast<uint16_t>(sizeof(gdt) - 1u);
 }
 
+std::expected<uint16_t, std::string> write_long_mode_bootstrap_tables(SlabAllocator& mem) {
+    return write_long_mode_bootstrap_tables(BootMemory(mem));
+}
+
 std::expected<LinuxBootResult, std::string> load_linux_64bit_from_bytes(
-    SlabAllocator& mem,
+    BootMemory mem,
     std::span<const std::byte> bzimage,
     std::span<const std::byte> initramfs,
     const std::string& cmdline,
     uint32_t vcpu_count,
     uint64_t committed_ram_bytes) {
+    if (!mem.valid()) {
+        return std::unexpected("load_linux_64bit: invalid BootMemory");
+    }
     if (bzimage.size() < 0x0268u) {
         return std::unexpected("load_linux_64bit: bzImage smaller than x86 boot header");
     }
@@ -171,10 +186,18 @@ std::expected<LinuxBootResult, std::string> load_linux_64bit_from_bytes(
         return std::unexpected("load_linux_64bit: kernel payload exceeds low guest RAM window");
     }
     if (!initramfs.empty()) {
-        if (kernel_load_gpa + payload.size() > QIV_GPA_INITRAMFS) {
+        if (kernel_load_gpa > QIV_GPA_INITRAMFS || payload.size() > (QIV_GPA_INITRAMFS - kernel_load_gpa)) {
             return std::unexpected("load_linux_64bit: kernel payload overlaps initramfs GPA (0x0400_0000)");
         }
-        if (QIV_GPA_INITRAMFS >= low_ram_avail || initramfs.size() > (low_ram_avail - QIV_GPA_INITRAMFS)) {
+        constexpr uint64_t kInitramfsBase = 64ULL << 20;
+        constexpr uint64_t kLowRamCeiling = 3ULL << 30;
+        if (committed_ram_bytes <= kInitramfsBase) {
+            return std::unexpected("load_linux_64bit: committed RAM must exceed 64 MiB for initramfs");
+        }
+        const uint64_t max_initramfs_bytes =
+            std::min<uint64_t>(committed_ram_bytes, kLowRamCeiling) - kInitramfsBase;
+        if (initramfs.size() > max_initramfs_bytes ||
+            initramfs.size() > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
             return std::unexpected("load_linux_64bit: initramfs exceeds low guest RAM window (<3 GiB MMIO hole)");
         }
     }
@@ -272,6 +295,17 @@ std::expected<LinuxBootResult, std::string> load_linux_64bit_from_bytes(
     out.gdtr_limit = *gdt_limit_res;
     out.kernel_load_gpa = kernel_load_gpa;
     return out;
+}
+
+std::expected<LinuxBootResult, std::string> load_linux_64bit_from_bytes(
+    SlabAllocator& mem,
+    std::span<const std::byte> bzimage,
+    std::span<const std::byte> initramfs,
+    const std::string& cmdline,
+    uint32_t vcpu_count,
+    uint64_t committed_ram_bytes) {
+    return load_linux_64bit_from_bytes(
+        BootMemory(mem), bzimage, initramfs, cmdline, vcpu_count, committed_ram_bytes);
 }
 
 std::expected<LinuxBootResult, std::string> load_linux_64bit(
