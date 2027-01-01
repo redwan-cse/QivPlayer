@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/root_workspace.hpp"
+#include "app/private_adb_supervisor.hpp"
 
 #include <Windows.h>
+#include <bcrypt.h>
 #include <winioctl.h>
 
 #include <algorithm>
@@ -9,6 +11,7 @@
 #include <atomic>
 #include <charconv>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace qiv::app {
@@ -1567,6 +1570,88 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::r
     return refreshed->insp;
 }
 
+std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::switch_to_stock(
+    const InstanceLock& lock,
+    std::string_view instance_uuid) {
+    if (!lock.valid()) {
+        return std::unexpected(make_err(RootErrorCode::Busy, "exclusive InstanceLock required"));
+    }
+    std::lock_guard<std::mutex> guard(op_mu_);
+    if (!is_valid_instance_uuid(instance_uuid)) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance UUID"));
+    }
+    if (!lock_matches_uuid(lock, instance_uuid)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Busy, "InstanceLock does not match target instance UUID"));
+    }
+    auto loaded = load_workspace_state(developer_root_, instance_uuid);
+    if (!loaded.has_value()) {
+        return std::unexpected(loaded.error());
+    }
+    if (!loaded->insp.has_developer_dir) {
+        return loaded->insp;
+    }
+    if (loaded->insp.journal_corrupt || loaded->insp.pointer_ambiguous) {
+        return std::unexpected(make_err(
+            RootErrorCode::AmbiguousPair,
+            "developer workspace ambiguous; preserve files and use offline stock recovery"));
+    }
+
+    auto next_epoch = allocate_next_generation(
+        developer_root_, instance_uuid, loaded->insp.epoch, loaded->state_rec);
+    if (!next_epoch.has_value()) {
+        return std::unexpected(next_epoch.error());
+    }
+
+    uint64_t preserved_last_committed = 0u;
+    if (loaded->state_rec.has_value()) {
+        preserved_last_committed = std::max(
+            loaded->state_rec->last_committed_generation,
+            loaded->state_rec->selected_mode == RootMode::Developer
+                ? loaded->state_rec->generation
+                : 0u);
+    }
+
+    const auto ws_dir = ws_dir_for(developer_root_, instance_uuid);
+    const auto state_path = ws_dir / kStateFile;
+    RootStateRecord next_state{};
+    next_state.schema = kRootStatusSchemaVersion;
+    next_state.instance_uuid = std::string(instance_uuid);
+    next_state.selected_mode = RootMode::Stock;
+    next_state.generation = 0u;
+    next_state.last_committed_generation = preserved_last_committed;
+    next_state.epoch = *next_epoch;
+    next_state.ambiguous = false;
+
+    auto state_json = serialize_root_state_json(next_state);
+    if (!state_json.has_value()) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, state_json.error()));
+    }
+    if (auto w = write_file_durable_atomic(developer_root_, state_path, *state_json); !w.has_value()) {
+        return std::unexpected(w.error());
+    }
+
+    if (loaded->op_rec.has_value()) {
+        const auto op_path = ws_dir / kOperationFile;
+        if (auto r = check_no_reparse_if_exists(op_path, false, true); !r.has_value()) {
+            return std::unexpected(r.error());
+        }
+        std::error_code ec;
+        std::filesystem::remove(op_path, ec);
+        if (ec) {
+            return std::unexpected(make_err(
+                RootErrorCode::Incompatible,
+                "failed clearing stale operation.json while switching to Stock"));
+        }
+    }
+
+    auto refreshed = load_workspace_state(developer_root_, instance_uuid);
+    if (!refreshed.has_value()) {
+        return std::unexpected(refreshed.error());
+    }
+    return refreshed->insp;
+}
+
 std::expected<RootBootPair, RootWorkspaceError> RootWorkspaceStore::select_stock_offline(
     const InstanceManager& mgr,
     std::string_view instance_id,
@@ -1629,6 +1714,142 @@ std::expected<RootBootPair, RootWorkspaceError> RootWorkspaceStore::resolve_boot
     return pair;
 }
 
+std::expected<RootBootPair, RootWorkspaceError> RootWorkspaceStore::resolve_pending_boot_pair(
+    const InstanceManager& mgr,
+    std::string_view instance_id,
+    std::string_view pending_boot_id) const {
+    if (!is_valid_root_contract_uuid(pending_boot_id)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible, "invalid pending activation boot UUID"));
+    }
+    auto cfg = mgr.load_stock_instance_strict(instance_id);
+    if (!cfg.has_value()) {
+        return std::unexpected(make_err(RootErrorCode::StockMissing, cfg.error()));
+    }
+    std::lock_guard<std::mutex> guard(op_mu_);
+    auto loaded = load_workspace_state(developer_root_, cfg->instance_uuid);
+    if (!loaded.has_value()) {
+        return std::unexpected(loaded.error());
+    }
+    if (!loaded->insp.has_developer_dir || loaded->insp.journal_corrupt ||
+        loaded->insp.pointer_ambiguous) {
+        return std::unexpected(make_err(
+            RootErrorCode::AmbiguousPair,
+            "developer workspace ambiguous; use offline stock recovery"));
+    }
+    if (!loaded->op_rec.has_value()) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible, "no pending activation journal found"));
+    }
+    const auto& op = *loaded->op_rec;
+    if (op.stage != RootOperationStage::Published || op.boot_id != pending_boot_id ||
+        op.candidate_generation == 0u) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "pending activation journal does not match requested boot id or stage"));
+    }
+    auto manifest = verify_generation_dir_intact(
+        developer_root_, cfg->instance_uuid, op.candidate_generation);
+    if (!manifest.has_value()) {
+        return std::unexpected(manifest.error());
+    }
+    const auto gen_dir = ws_dir_for(developer_root_, cfg->instance_uuid) /
+                         kGenerationsDir / std::to_string(op.candidate_generation);
+    RootBootPair pair{};
+    pair.mode = RootMode::Developer;
+    pair.generation = op.candidate_generation;
+    pair.ramdisk_path = gen_dir / kRamdiskFile;
+    pair.userdata_path = gen_dir / kUserdataFile;
+    pair.boot_hashes = manifest->hashes;
+    return pair;
+}
+
+std::expected<void, RootWorkspaceError> RootWorkspaceStore::write_live_status_snapshot(
+    std::string_view instance_uuid,
+    const RootStatusSnapshot& snapshot) const {
+    if (!is_valid_instance_uuid(instance_uuid)) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance UUID"));
+    }
+    if (snapshot.instance_id != instance_uuid) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible, "live status instance UUID mismatch"));
+    }
+    auto json = serialize_root_status_json(snapshot);
+    if (!json.has_value()) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, json.error()));
+    }
+    std::lock_guard<std::mutex> guard(op_mu_);
+    const auto ws_dir = ws_dir_for(developer_root_, instance_uuid);
+    const DWORD attrs = GetFileAttributesW(ws_dir.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible, "developer workspace directory missing or unsafe"));
+    }
+    return write_file_durable_atomic(developer_root_, ws_dir / "live_status.json", *json);
+}
+
+std::expected<std::optional<RootLiveStatusRead>, RootWorkspaceError>
+RootWorkspaceStore::read_live_status_snapshot(std::string_view instance_uuid) const {
+    if (!is_valid_instance_uuid(instance_uuid)) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance UUID"));
+    }
+    std::lock_guard<std::mutex> guard(op_mu_);
+    const auto ws_dir = ws_dir_for(developer_root_, instance_uuid);
+    const auto path = ws_dir / "live_status.json";
+    auto raw = read_bounded_file_no_reparse(developer_root_, path, kMaxRootStatusJsonBytes);
+    if (!raw.has_value()) {
+        return std::unexpected(raw.error());
+    }
+    if (!raw->has_value()) {
+        return std::optional<RootLiveStatusRead>{};
+    }
+    auto parsed = parse_root_status_json(**raw);
+    if (!parsed.has_value()) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, parsed.error()));
+    }
+    if (parsed->instance_id != instance_uuid) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible, "live status instance UUID mismatch"));
+    }
+    uint64_t age_ms = UINT64_MAX;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) != FALSE) {
+        FILETIME now_ft{};
+        GetSystemTimeAsFileTime(&now_ft);
+        ULARGE_INTEGER u_now{};
+        ULARGE_INTEGER u_mod{};
+        u_now.LowPart = now_ft.dwLowDateTime;
+        u_now.HighPart = now_ft.dwHighDateTime;
+        u_mod.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+        u_mod.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+        if (u_now.QuadPart >= u_mod.QuadPart) {
+            age_ms = (u_now.QuadPart - u_mod.QuadPart) / 10000ULL;
+        } else if ((u_mod.QuadPart - u_now.QuadPart) <= 50000000ULL) {
+            age_ms = 0u;
+        }
+    }
+    return std::optional<RootLiveStatusRead>(RootLiveStatusRead{
+        .snapshot = std::move(*parsed),
+        .file_age_ms = age_ms,
+    });
+}
+
+void RootWorkspaceStore::clear_live_status_snapshot(std::string_view instance_uuid) const noexcept {
+    if (!is_valid_instance_uuid(instance_uuid)) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(op_mu_);
+    const auto path = ws_dir_for(developer_root_, instance_uuid) / "live_status.json";
+    if (!check_developer_chain_no_reparse(developer_root_, path).has_value() ||
+        !check_no_reparse_if_exists(path, false, true).has_value()) {
+        return;
+    }
+    std::error_code ec;
+    (void)std::filesystem::remove(path, ec);
+}
+
 std::expected<void, RootWorkspaceError> RootWorkspaceStore::remove_developer_workspace(
     const InstanceManager& mgr,
     std::string_view instance_id) {
@@ -1675,6 +1896,320 @@ std::expected<void, RootWorkspaceError> RootWorkspaceStore::remove_developer_wor
         return std::unexpected(make_err(
             RootErrorCode::Incompatible,
             "failed removing developer workspace directory"));
+    }
+    return {};
+}
+
+namespace {
+
+constexpr std::string_view kLoopbackPrefix = "127.0.0.1:";
+constexpr uint32_t kStatusAdbTimeoutMs = 15000u;
+constexpr size_t kStatusAdbMaxOutputBytes = 16384u;
+constexpr size_t kUptimeAdbMaxOutputBytes = 4096u;
+constexpr std::wstring_view kGuestStatusTmpPath = L"/data/misc/qivroot/status.json.tmp";
+constexpr std::wstring_view kGuestStatusCommitCmd =
+    L"chmod 0644 /data/misc/qivroot/status.json.tmp && "
+    L"mv -f /data/misc/qivroot/status.json.tmp /data/misc/qivroot/status.json";
+constexpr std::wstring_view kGuestStatusCleanupCmd =
+    L"rm -f /data/misc/qivroot/status.json.tmp";
+
+std::expected<uint16_t, RootWorkspaceError> parse_strict_loopback_serial(std::string_view serial) {
+    if (!serial.starts_with(kLoopbackPrefix)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "ADB serial must be strictly loopback 127.0.0.1:<port>"));
+    }
+    const std::string_view port_sv = serial.substr(kLoopbackPrefix.size());
+    if (port_sv.empty() || port_sv.size() > 5u || port_sv[0] == '0') {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "ADB loopback port is empty, has leading zero, or exceeds 5 digits"));
+    }
+    uint32_t port_val = 0u;
+    for (const char ch : port_sv) {
+        if (ch < '0' || ch > '9') {
+            return std::unexpected(make_err(
+                RootErrorCode::Incompatible,
+                "ADB loopback port contains non-digit character"));
+        }
+        port_val = port_val * 10u + static_cast<uint32_t>(ch - '0');
+    }
+    if (port_val == 0u || port_val > std::numeric_limits<uint16_t>::max()) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "ADB loopback port is out of valid TCP range"));
+    }
+    return static_cast<uint16_t>(port_val);
+}
+
+struct ScopedTempStatusFile {
+    std::filesystem::path path;
+
+    ScopedTempStatusFile() = default;
+    ~ScopedTempStatusFile() {
+        reset();
+    }
+
+    ScopedTempStatusFile(const ScopedTempStatusFile&) = delete;
+    ScopedTempStatusFile& operator=(const ScopedTempStatusFile&) = delete;
+
+    ScopedTempStatusFile(ScopedTempStatusFile&& other) noexcept
+        : path(std::move(other.path)) {
+        other.path.clear();
+    }
+    ScopedTempStatusFile& operator=(ScopedTempStatusFile&& other) noexcept {
+        if (this != &other) {
+            reset();
+            path = std::move(other.path);
+            other.path.clear();
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            path.clear();
+        }
+    }
+};
+
+std::expected<ScopedTempStatusFile, RootWorkspaceError> write_temp_status_file(
+    std::string_view payload) {
+    std::error_code ec;
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path(ec);
+    if (ec || tmp_dir.empty()) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "failed resolving temporary directory for status snapshot"));
+    }
+    uint64_t nonce = 0u;
+    const NTSTATUS status = BCryptGenRandom(
+        nullptr,
+        reinterpret_cast<PUCHAR>(&nonce),
+        static_cast<ULONG>(sizeof(nonce)),
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (!BCRYPT_SUCCESS(status)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "failed generating random nonce for temporary status file"));
+    }
+    static constexpr wchar_t kHexDigits[] = L"0123456789abcdef";
+    std::wstring hex_nonce(16u, L'0');
+    for (int i = 15; i >= 0; --i) {
+        hex_nonce[static_cast<size_t>(i)] = kHexDigits[nonce & 0xFu];
+        nonce >>= 4u;
+    }
+
+    ScopedTempStatusFile tmp;
+    tmp.path = tmp_dir / (L"qivroot_status_" + std::to_wstring(GetCurrentProcessId()) +
+                          L"_" + hex_nonce + L".json");
+    UniqueHandle h(CreateFileW(
+        tmp.path.c_str(),
+        GENERIC_WRITE,
+        0u,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
+        nullptr));
+    if (!h.valid()) {
+        tmp.path.clear();
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "failed creating temporary status snapshot file"));
+    }
+    size_t offset = 0u;
+    while (offset < payload.size()) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(payload.size() - offset, 65536u));
+        DWORD written = 0u;
+        if (WriteFile(h.value, payload.data() + offset, chunk, &written, nullptr) == FALSE ||
+            written != chunk) {
+            return std::unexpected(make_err(
+                RootErrorCode::Incompatible,
+                "failed writing temporary status snapshot file"));
+        }
+        offset += written;
+    }
+    if (FlushFileBuffers(h.value) == FALSE) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "failed flushing temporary status snapshot file"));
+    }
+    h.reset();
+    return tmp;
+}
+
+} // namespace
+
+std::expected<uint64_t, std::string> parse_guest_uptime_ms(
+    std::string_view uptime_text) noexcept {
+    size_t pos = 0u;
+    while (pos < uptime_text.size() && (uptime_text[pos] == ' ' || uptime_text[pos] == '\t')) {
+        ++pos;
+    }
+    if (pos >= uptime_text.size()) {
+        return std::unexpected(std::string("empty uptime"));
+    }
+
+    uint64_t seconds = 0u;
+    size_t int_digits = 0u;
+    while (pos < uptime_text.size()) {
+        const char ch = uptime_text[pos];
+        if (ch < '0' || ch > '9') {
+            break;
+        }
+        const uint64_t digit = static_cast<uint64_t>(ch - '0');
+        if (seconds > (std::numeric_limits<uint64_t>::max() - digit) / 10u) {
+            return std::unexpected(std::string("overflow"));
+        }
+        seconds = seconds * 10u + digit;
+        ++int_digits;
+        ++pos;
+    }
+    if (int_digits == 0u) {
+        return std::unexpected(std::string("bad uptime"));
+    }
+
+    uint64_t frac_ms = 0u;
+    if (pos < uptime_text.size() && uptime_text[pos] == '.') {
+        ++pos;
+        size_t frac_digits = 0u;
+        uint64_t scale = 100u;
+        while (pos < uptime_text.size()) {
+            const char ch = uptime_text[pos];
+            if (ch < '0' || ch > '9') {
+                break;
+            }
+            if (scale > 0u) {
+                frac_ms += static_cast<uint64_t>(ch - '0') * scale;
+                scale /= 10u;
+            }
+            ++frac_digits;
+            ++pos;
+        }
+        if (frac_digits == 0u) {
+            return std::unexpected(std::string("bad uptime"));
+        }
+    }
+
+    if (pos < uptime_text.size()) {
+        const char sep = uptime_text[pos];
+        if (sep != ' ' && sep != '\t' && sep != '\r' && sep != '\n') {
+            return std::unexpected(std::string("bad uptime"));
+        }
+    }
+
+    if (seconds > std::numeric_limits<uint64_t>::max() / 1000u) {
+        return std::unexpected(std::string("overflow"));
+    }
+    const uint64_t sec_ms = seconds * 1000u;
+    if (frac_ms > std::numeric_limits<uint64_t>::max() - sec_ms) {
+        return std::unexpected(std::string("overflow"));
+    }
+    return sec_ms + frac_ms;
+}
+
+std::expected<std::string, RootWorkspaceError> build_readonly_status_push_payload(
+    const RootStatusSnapshot& snapshot,
+    std::string_view serial) {
+    if (auto port = parse_strict_loopback_serial(serial); !port.has_value()) {
+        return std::unexpected(port.error());
+    }
+    if (auto valid = validate_root_status_snapshot(snapshot); !valid.has_value()) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, valid.error()));
+    }
+    auto json = serialize_root_status_json(snapshot);
+    if (!json.has_value()) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, json.error()));
+    }
+    if (json->size() > kMaxRootStatusJsonBytes) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "status snapshot payload exceeds 4096-byte limit"));
+    }
+    return *json;
+}
+
+std::expected<uint64_t, std::string> read_guest_monotonic_ms(
+    const PrivateAdbSupervisor& adb,
+    std::string_view serial,
+    const std::atomic<bool>* cancel) {
+    if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+        return std::unexpected("cancelled");
+    }
+    auto port = parse_strict_loopback_serial(serial);
+    if (!port.has_value()) {
+        return std::unexpected(port.error().message);
+    }
+    static constexpr std::array<std::wstring_view, 3> kArgs = {
+        L"shell", L"cat", L"/proc/uptime",
+    };
+    auto res = adb.run_for_device(*port, kArgs, kStatusAdbTimeoutMs, kUptimeAdbMaxOutputBytes, cancel);
+    if (!res.has_value()) {
+        return std::unexpected("failed executing guest uptime read: " + res.error());
+    }
+    if (res->timed_out) {
+        return std::unexpected("timed out reading guest /proc/uptime");
+    }
+    if (res->exit_code != 0) {
+        return std::unexpected("guest /proc/uptime returned non-zero exit code");
+    }
+    return parse_guest_uptime_ms(res->stdout_text);
+}
+
+std::expected<void, RootWorkspaceError> publish_readonly_status_snapshot(
+    const PrivateAdbSupervisor& adb,
+    std::string_view serial,
+    const RootStatusSnapshot& snapshot) {
+    auto port = parse_strict_loopback_serial(serial);
+    if (!port.has_value()) {
+        return std::unexpected(port.error());
+    }
+    auto payload = build_readonly_status_push_payload(snapshot, serial);
+    if (!payload.has_value()) {
+        return std::unexpected(payload.error());
+    }
+    auto tmp_file = write_temp_status_file(*payload);
+    if (!tmp_file.has_value()) {
+        return std::unexpected(tmp_file.error());
+    }
+
+    const std::wstring local_path_w = tmp_file->path.wstring();
+    const std::array<std::wstring_view, 3> push_args = {
+        L"push", local_path_w, kGuestStatusTmpPath,
+    };
+    auto push_res = adb.run_for_device(*port, push_args, kStatusAdbTimeoutMs, kStatusAdbMaxOutputBytes);
+    if (!push_res.has_value() || push_res->timed_out || push_res->exit_code != 0) {
+        static constexpr std::array<std::wstring_view, 2> kCleanupArgs = {
+            L"shell", kGuestStatusCleanupCmd,
+        };
+        auto cleanup_res = adb.run_for_device(*port, kCleanupArgs, kStatusAdbTimeoutMs, kStatusAdbMaxOutputBytes);
+        std::string msg = push_res.has_value()
+                              ? "adb push of status snapshot failed or timed out"
+                              : ("adb push transport error: " + push_res.error());
+        if (!cleanup_res.has_value() || cleanup_res->timed_out || cleanup_res->exit_code != 0) {
+            msg += "; guest tmp cleanup failed";
+        }
+        return std::unexpected(make_err(RootErrorCode::RuntimeUnavailable, std::move(msg)));
+    }
+
+    static constexpr std::array<std::wstring_view, 2> kCommitArgs = {
+        L"shell", kGuestStatusCommitCmd,
+    };
+    auto commit_res = adb.run_for_device(*port, kCommitArgs, kStatusAdbTimeoutMs, kStatusAdbMaxOutputBytes);
+    if (!commit_res.has_value() || commit_res->timed_out || commit_res->exit_code != 0) {
+        static constexpr std::array<std::wstring_view, 2> kCleanupArgs = {
+            L"shell", kGuestStatusCleanupCmd,
+        };
+        auto cleanup_res = adb.run_for_device(*port, kCleanupArgs, kStatusAdbTimeoutMs, kStatusAdbMaxOutputBytes);
+        std::string msg = commit_res.has_value()
+                              ? "atomic guest commit of status snapshot failed or timed out"
+                              : ("adb commit transport error: " + commit_res.error());
+        if (!cleanup_res.has_value() || cleanup_res->timed_out || cleanup_res->exit_code != 0) {
+            msg += "; guest tmp cleanup failed";
+        }
+        return std::unexpected(make_err(RootErrorCode::RuntimeUnavailable, std::move(msg)));
     }
     return {};
 }

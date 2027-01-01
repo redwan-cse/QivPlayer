@@ -2,6 +2,7 @@
 #pragma once
 
 #include "app/device_presets.hpp"
+#include "app/root_status_contract.hpp"
 #include "input/keymap_profile.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/fluent_theme.hpp"
@@ -125,6 +126,12 @@ enum class HudUiActionKind : uint8_t {
     OpenLocationPicker,
     BrowseCameraImageFile,
     BrowseCameraVideoFile,
+    RequestEnableRoot,
+    CancelRootOperation,
+    ReturnToStockAndRestart,
+    BootStockNowOffline,
+    RemoveDeveloperWorkspace,
+    ExportRootDiagnostic,
 };
 
 struct HudCameraDevice {
@@ -397,6 +404,49 @@ struct HudBootSplashState {
     std::string error_text;
 };
 
+struct HudRootUiState {
+    bool supported_launch = true; // false for --headless / raw overrides
+    bool tuple_supported = false;
+    bool has_developer_workspace = false;
+    bool can_remove_workspace = false; // true ONLY when target instance is stopped & has_developer_workspace
+    bool in_progress = false;
+    bool runtime_stale = false;
+    bool manager_stale = false;
+    bool retryable = false;
+    qiv::app::RootRunningMode running_mode = qiv::app::RootRunningMode::Stopped;
+    qiv::app::RootMode selected_mode = qiv::app::RootMode::Stock;
+    std::optional<qiv::app::RootMode> requested_mode;
+    qiv::app::RootPhase phase = qiv::app::RootPhase::Off;
+    qiv::app::RootRuntimeState runtime_state = qiv::app::RootRuntimeState::Unknown;
+    qiv::app::RootManagerState manager_state = qiv::app::RootManagerState::Unknown;
+    qiv::app::RootErrorCode error_code = qiv::app::RootErrorCode::None;
+    qiv::app::RootProgressStage progress_stage = qiv::app::RootProgressStage::Idle;
+    uint64_t bytes_done = 0u;
+    uint64_t bytes_total = 0u;
+    uint64_t required_disk_bytes = 0u;
+    uint64_t developer_workspace_bytes = 0u;
+    std::string instance_display_name;
+    std::string instance_uuid;
+    std::string build_id;
+    std::string magisk_version;
+    std::string qivroot_version;
+    std::string status_detail; // sanitized single-step operator hint, never paths/keys
+};
+
+[[nodiscard]] const char* root_running_mode_label(qiv::app::RootRunningMode m) noexcept;
+[[nodiscard]] const char* root_selected_mode_label(qiv::app::RootMode m) noexcept;
+[[nodiscard]] const char* root_phase_label(qiv::app::RootPhase p) noexcept;
+[[nodiscard]] const char* root_runtime_evidence_label(
+    qiv::app::RootRuntimeState state, bool stale) noexcept;
+[[nodiscard]] const char* root_manager_evidence_label(
+    qiv::app::RootManagerState state, bool stale) noexcept;
+[[nodiscard]] const char* root_progress_stage_label(qiv::app::RootProgressStage s) noexcept;
+[[nodiscard]] const char* root_error_guidance_text(qiv::app::RootErrorCode code) noexcept;
+[[nodiscard]] std::string format_root_confirmation_summary(const HudRootUiState& s);
+[[nodiscard]] bool can_trigger_enable_root(const HudRootUiState& s) noexcept;
+[[nodiscard]] bool can_trigger_boot_stock_offline(const HudRootUiState& s) noexcept;
+[[nodiscard]] bool can_trigger_remove_dev_workspace(const HudRootUiState& s) noexcept;
+
 struct HudUiAction {
     HudUiActionKind kind = HudUiActionKind::None;
     std::string target_instance_id;
@@ -452,6 +502,7 @@ struct HudState {
     std::vector<HudAppTab> app_tabs;
     HudSettingsDraft settings_draft{};
     HudGmsUiState gms{};
+    HudRootUiState root_ui{};
     HudBootSplashState boot{};
     double fps = 0.0;
     double p50_ms = 0.0;
@@ -528,6 +579,7 @@ private:
     void render_device_manager_content(HudState& state, bool standalone_window);
     void render_settings_view(HudState& state);
     void render_gms_modal(HudState& state);
+    void render_root_modals(HudState& state);
     void render_toast(const HudState& state);
 
     bool initialized_ = false;
@@ -562,6 +614,12 @@ private:
     std::string gnss_gpx_checked_path_;
     std::string gnss_gpx_status_;
     bool gnss_gpx_valid_ = false;
+    bool open_root_confirm_popup_ = false;
+    bool root_confirm_checked_ = false;
+    std::string root_confirm_instance_uuid_;
+    bool open_root_remove_popup_ = false;
+    bool root_remove_checked_ = false;
+    std::string root_remove_instance_uuid_;
     bool batch_mode_ = false;
     std::vector<std::string> batch_selected_ids_;
 };

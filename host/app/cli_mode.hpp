@@ -52,4 +52,46 @@ struct LaunchModeInputs {
 // - Bare qivplayer.exe (no instance/kernel/utility flags) -> Manager (new Phase 6G default hub)
 [[nodiscard]] LaunchMode resolve_launch_mode(const LaunchModeInputs& in) noexcept;
 
+struct DeveloperLaunchEligibilityInputs {
+    LaunchMode launch_mode = LaunchMode::Manager;
+    bool headless = false;
+    bool has_userdata_override = false;
+    bool has_kernel_override = false;
+    bool has_initramfs_override = false;
+    bool has_cmdline_override = false;
+    bool has_blk_override = false;
+    bool has_gms_override = false;
+    bool has_explicit_android_dir_override = false;
+};
+
+// Returns true ONLY for normal managed Emulator launches with zero raw CLI overrides
+// and never for headless mode, utility windows, or CLI commands.
+[[nodiscard]] bool is_developer_root_allowed_for_launch(
+    const DeveloperLaunchEligibilityInputs& in) noexcept;
+
+struct DefaultBootstrapInputs {
+    std::string_view target_id;
+    bool default_cfg_exists = false;
+    bool default_userdata_exists = false;
+    bool instances_empty = false;
+    bool force_stock_offline = false;
+    bool activating_root_pending = false;
+    bool default_has_developer_dir = false;
+};
+
+// Returns true only when bootstrapping the "default" instance is safe.
+// Never recreates a missing default/userdata.ext4.img during offline recovery,
+// pending developer activation, or when a developer workspace already exists.
+[[nodiscard]] bool should_bootstrap_default_instance(
+    const DefaultBootstrapInputs& in) noexcept;
+
+inline constexpr std::string_view kEnableLocalAdbForRootGuidance =
+    "Enable local ADB debug (127.0.0.1) in Developer options before activating Developer root mode.";
+
+// Returns true when local loopback ADB is enabled and bound to a non-zero port
+// so Developer root activation can verify the guest runtime without timing out.
+[[nodiscard]] bool is_adb_ready_for_root_activation(
+    bool adb_enabled,
+    uint16_t adb_port) noexcept;
+
 } // namespace qiv::app

@@ -4,6 +4,7 @@
 #include "app/instance_manager.hpp"
 #include "app/root_status_contract.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -13,6 +14,8 @@
 #include <string_view>
 
 namespace qiv::app {
+
+class PrivateAdbSupervisor;
 
 enum class RootFaultPoint : uint8_t {
     None = 0,
@@ -33,6 +36,11 @@ struct RootBootPair {
     std::filesystem::path ramdisk_path;
     std::filesystem::path userdata_path;
     std::optional<RootGenerationHashes> boot_hashes;
+};
+
+struct RootLiveStatusRead {
+    RootStatusSnapshot snapshot{};
+    uint64_t file_age_ms = 0u;
 };
 
 struct RootWorkspaceInspection {
@@ -112,6 +120,12 @@ public:
         const InstanceLock& lock,
         std::string_view instance_uuid);
 
+    // Switches a clean workspace back to Stock mode without deleting developer generations,
+    // preserving last_committed_generation and incrementing epoch so begin_reopen() can restore it.
+    [[nodiscard]] std::expected<RootWorkspaceInspection, RootWorkspaceError> switch_to_stock(
+        const InstanceLock& lock,
+        std::string_view instance_uuid);
+
     [[nodiscard]] std::expected<RootBootPair, RootWorkspaceError> select_stock_offline(
         const InstanceManager& mgr,
         std::string_view instance_id,
@@ -122,6 +136,22 @@ public:
         std::string_view instance_id,
         const std::filesystem::path& stock_ramdisk) const;
 
+    // Resolves an uncommitted Published candidate generation strictly matching pending_boot_id
+    // (for managed --activate-root-pending child verification and commit).
+    [[nodiscard]] std::expected<RootBootPair, RootWorkspaceError> resolve_pending_boot_pair(
+        const InstanceManager& mgr,
+        std::string_view instance_id,
+        std::string_view pending_boot_id) const;
+
+    // Atomically writes or reads the bounded (<= 4096 B) host-private live_status.json snapshot
+    // inside an existing developer workspace directory. Never creates .developer/<uuid>/.
+    [[nodiscard]] std::expected<void, RootWorkspaceError> write_live_status_snapshot(
+        std::string_view instance_uuid,
+        const RootStatusSnapshot& snapshot) const;
+    [[nodiscard]] std::expected<std::optional<RootLiveStatusRead>, RootWorkspaceError>
+        read_live_status_snapshot(std::string_view instance_uuid) const;
+    void clear_live_status_snapshot(std::string_view instance_uuid) const noexcept;
+
     [[nodiscard]] std::expected<void, RootWorkspaceError> remove_developer_workspace(
         const InstanceManager& mgr,
         std::string_view instance_id);
@@ -130,5 +160,22 @@ private:
     std::filesystem::path developer_root_;
     mutable std::mutex op_mu_;
 };
+
+[[nodiscard]] std::expected<uint64_t, std::string> parse_guest_uptime_ms(
+    std::string_view uptime_text) noexcept;
+
+[[nodiscard]] std::expected<std::string, RootWorkspaceError> build_readonly_status_push_payload(
+    const RootStatusSnapshot& snapshot,
+    std::string_view serial);
+
+[[nodiscard]] std::expected<uint64_t, std::string> read_guest_monotonic_ms(
+    const PrivateAdbSupervisor& adb,
+    std::string_view serial,
+    const std::atomic<bool>* cancel = nullptr);
+
+[[nodiscard]] std::expected<void, RootWorkspaceError> publish_readonly_status_snapshot(
+    const PrivateAdbSupervisor& adb,
+    std::string_view serial,
+    const RootStatusSnapshot& snapshot);
 
 } // namespace qiv::app

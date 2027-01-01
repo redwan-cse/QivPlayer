@@ -675,9 +675,65 @@ void ScopedTempFile::close_handle() noexcept {
 } // namespace detail
 
 std::span<const RootTupleEntry> builtin_approved_root_catalog() noexcept {
-    // Intentionally empty until a full host/guest/kernel/adapter/APK tuple passes
-    // live qualification and explicit owner approval.
-    return {};
+    static const std::array<RootTupleEntry, 1> kApproved = {
+        RootTupleEntry{
+            .tuple_id = "qivplayer-aosp16-7b8-x86_64-magisk31.1-qivroot0.1.1",
+            .host_commit = "4f75169",
+            .abi = "x86_64",
+            .system_sha256 = "5fd5fbf0a86bbae8930785d2c59b7bcca01b0dae11f437a71371fd137a06ea52",
+            .vendor_sha256 = "36a3e1de5d28f5521baff16f70ebc8118fe88e7e57f8aee384083c4ba0d573bd",
+            .pristine_ramdisk_sha256 = "fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53",
+            .kernel_sha256 = "32767c092d8669f25e4b282e870ddc7f41986b3deaeb50b868d0e6b7215b5399",
+            .userdata_template_sha256 = "cddf1e0e6484caf1fe5346355b6794b5aacebb1d9ae162fddc8a0b4e13294ed1",
+            .derived_ramdisk_sha256 = "71c937dd238946d95cd3178dc7e825bdff9dd928a986ae38e08f611150a57754",
+            .qivroot_apk_sha256 = "4a54a95a35d4c3158feaf56d4125b8a5551a013a482c1911ba36d02ad8516576",
+            .qivroot_signer_sha256 = "46e3194ec1843cafa78b27b4b0f35fbb2f3c7afbdee8e5668846c8b909e83be8",
+            .magisk_version = "31.1",
+            .magisk_version_code = 31100u,
+            .magisk_url = "https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk",
+            .magisk_apk_sha256 = "89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7",
+            .magisk_signer_sha256 = "b4cb83b4dad99f997dbe872f013aa16c14eec41d167021f371f7e1330f273ee6",
+            .magisk_expected_bytes = 10679283ULL,
+        },
+    };
+    return kApproved;
+}
+
+const RootTupleEntry* find_approved_root_tuple_by_id(std::string_view tuple_id) noexcept {
+    if (tuple_id.empty()) {
+        return nullptr;
+    }
+    for (const auto& entry : builtin_approved_root_catalog()) {
+        if (entry.tuple_id == tuple_id) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+const RootTupleEntry* find_approved_root_tuple_for_hashes(
+    std::string_view kernel_sha256,
+    std::string_view system_sha256,
+    std::string_view vendor_sha256,
+    std::string_view ramdisk_sha256,
+    std::string_view userdata_template_sha256) noexcept {
+    if (!is_valid_sha256_hex(kernel_sha256) ||
+        !is_valid_sha256_hex(system_sha256) ||
+        !is_valid_sha256_hex(vendor_sha256) ||
+        !is_valid_sha256_hex(ramdisk_sha256) ||
+        !is_valid_sha256_hex(userdata_template_sha256)) {
+        return nullptr;
+    }
+    for (const auto& entry : builtin_approved_root_catalog()) {
+        if (constant_time_equal(entry.kernel_sha256, kernel_sha256) &&
+            constant_time_equal(entry.system_sha256, system_sha256) &&
+            constant_time_equal(entry.vendor_sha256, vendor_sha256) &&
+            constant_time_equal(entry.derived_ramdisk_sha256, ramdisk_sha256) &&
+            constant_time_equal(entry.userdata_template_sha256, userdata_template_sha256)) {
+            return &entry;
+        }
+    }
+    return nullptr;
 }
 
 bool is_allowed_magisk_download_url(std::string_view url) noexcept {
@@ -1037,9 +1093,18 @@ std::expected<std::vector<std::vector<uint8_t>>, std::string> parse_apk_signing_
         }
         if (sd_cursor < sd_end) {
             std::span<const uint8_t> additional_attrs_buf;
-            if (!read_u32_prefixed(signed_data_buf, sd_cursor, sd_end, additional_attrs_buf) ||
-                sd_cursor != sd_end) {
+            if (!read_u32_prefixed(signed_data_buf, sd_cursor, sd_end, additional_attrs_buf)) {
                 return std::unexpected("Trailing or malformed bytes in APK v2 signed_data");
+            }
+            if (sd_cursor != sd_end) {
+                // Standard Android apksig V2SchemeSigner appends a 4-byte reserved zero uint32
+                // after additionalAttributes (present in real signed APKs including Magisk v31.1).
+                uint32_t reserved_tail = 1u;
+                if (sd_end - sd_cursor != 4ULL ||
+                    !read_u32_le(signed_data_buf, sd_cursor, reserved_tail) ||
+                    reserved_tail != 0u) {
+                    return std::unexpected("Trailing or malformed bytes in APK v2 signed_data");
+                }
             }
         }
 

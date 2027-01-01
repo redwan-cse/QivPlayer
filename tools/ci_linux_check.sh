@@ -369,6 +369,7 @@ SH_FILES=(
     guest/tests/initramfs/*.sh
     guest/tests/initramfs/init
     guest/android/device/qiv/qivplayer/*.sh
+    guest/android/device/qiv/qivplayer/devroot/*.sh
     guest/android/patches/adbd/*.sh
     guest/android/patches/audio/*.sh
     guest/android/patches/camera/*.sh

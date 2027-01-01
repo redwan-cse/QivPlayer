@@ -2845,18 +2845,243 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         ImGui::Spacing();
 
         if (begin_setting_card("##DevRootAccessCard", sc)) {
-            ImGui::TextUnformatted("Root access (Phase 7B.8)");
+            const HudRootUiState& r = state.root_ui;
+            ImGui::TextUnformatted("Root access (Developer opt-in)");
+            ImGui::TextDisabled(
+                "Optional, isolated, reversible developer environment. Stock stays unrooted, clean, and default.");
             ImGui::Spacing();
-            ImGui::BeginDisabled(true);
-            int root_mode_idx = 0;
-            const char* kRootModes[] = {
-                "Stock — Unrooted (Phase 7B.8 opt-in coming soon)",
+
+            auto phase_color = [&]() -> ImVec4 {
+                switch (r.phase) {
+                    case qiv::app::RootPhase::Active:
+                        return ImVec4(0.10f, 0.62f, 0.28f, 1.0f);
+                    case qiv::app::RootPhase::Degraded:
+                        return ImVec4(0.84f, 0.52f, 0.08f, 1.0f);
+                    case qiv::app::RootPhase::RecoveryRequired:
+                        return ImVec4(0.84f, 0.18f, 0.18f, 1.0f);
+                    case qiv::app::RootPhase::Preparing:
+                    case qiv::app::RootPhase::Booting:
+                    case qiv::app::RootPhase::Verifying:
+                    case qiv::app::RootPhase::Restoring:
+                        return ImVec4(0.08f, 0.45f, 0.82f, 1.0f);
+                    case qiv::app::RootPhase::Off:
+                        return ImVec4(0.45f, 0.48f, 0.54f, 1.0f);
+                }
+                return ImVec4(0.45f, 0.48f, 0.54f, 1.0f);
             };
-            ImGui::SetNextItemWidth(std::max(240.0f * sc, std::min(380.0f * sc, pane_w - 32.0f * sc)));
-            (void)ImGui::Combo("##dev_root_mode", &root_mode_idx, kRootModes, 1);
-            ImGui::EndDisabled();
-            ImGui::TextWrapped(
-                "Reserved for Phase 7B.8 (QivRoot): optional, reversible, per-instance root without modifying the stock read-only Android image.");
+
+            if (ImGui::BeginTable("##RootStatusTable", 2, ImGuiTableFlags_SizingFixedFit)) {
+                auto status_row = [](const char* label, const char* value, const ImVec4* col = nullptr) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("%s", label);
+                    ImGui::TableNextColumn();
+                    if (col != nullptr) {
+                        ImGui::TextColored(*col, "%s", value);
+                    } else {
+                        ImGui::TextUnformatted(value);
+                    }
+                };
+                status_row("Running environment", root_running_mode_label(r.running_mode));
+                status_row("Selected for next boot", root_selected_mode_label(r.selected_mode));
+                if (r.requested_mode.has_value()) {
+                    const ImVec4 pending_col(0.08f, 0.45f, 0.82f, 1.0f);
+                    status_row("Pending change", root_selected_mode_label(*r.requested_mode), &pending_col);
+                }
+                const ImVec4 pcol = phase_color();
+                status_row("Phase", root_phase_label(r.phase), &pcol);
+
+                const bool rt_warn = r.runtime_stale ||
+                                     r.runtime_state == qiv::app::RootRuntimeState::Absent ||
+                                     r.runtime_state == qiv::app::RootRuntimeState::Incompatible;
+                const ImVec4 rt_col = (r.runtime_state == qiv::app::RootRuntimeState::Responding && !r.runtime_stale)
+                                          ? ImVec4(0.10f, 0.62f, 0.28f, 1.0f)
+                                          : (rt_warn ? ImVec4(0.84f, 0.52f, 0.08f, 1.0f)
+                                                     : ImVec4(0.45f, 0.48f, 0.54f, 1.0f));
+                status_row("Runtime", root_runtime_evidence_label(r.runtime_state, r.runtime_stale), &rt_col);
+
+                const bool mgr_warn = r.manager_stale ||
+                                      r.manager_state == qiv::app::RootManagerState::Absent ||
+                                      r.manager_state == qiv::app::RootManagerState::Incompatible;
+                const ImVec4 mgr_col = (r.manager_state == qiv::app::RootManagerState::Verified && !r.manager_stale)
+                                           ? ImVec4(0.10f, 0.62f, 0.28f, 1.0f)
+                                           : (mgr_warn ? ImVec4(0.84f, 0.52f, 0.08f, 1.0f)
+                                                       : ImVec4(0.45f, 0.48f, 0.54f, 1.0f));
+                status_row("Manager", root_manager_evidence_label(r.manager_state, r.manager_stale), &mgr_col);
+                ImGui::EndTable();
+            }
+
+            if (!r.magisk_version.empty() || !r.build_id.empty()) {
+                ImGui::Spacing();
+                ImGui::TextDisabled(
+                    "Approved tuple: %s%s%s",
+                    r.build_id.empty() ? "unavailable" : r.build_id.c_str(),
+                    r.magisk_version.empty() ? "" : " | Magisk ",
+                    r.magisk_version.empty() ? "" : r.magisk_version.c_str());
+            }
+
+            if (!r.supported_launch) {
+                ImGui::Spacing();
+                ImGui::TextColored(
+                    ImVec4(0.84f, 0.52f, 0.08f, 1.0f),
+                    "Developer root activation is disabled for headless or raw CLI override launches.");
+            } else if (!r.tuple_supported) {
+                ImGui::Spacing();
+                ImGui::TextColored(
+                    ImVec4(0.84f, 0.52f, 0.08f, 1.0f),
+                    "This Android image set does not match an approved developer root tuple.");
+            }
+
+            if (r.error_code != qiv::app::RootErrorCode::None ||
+                r.phase == qiv::app::RootPhase::Degraded ||
+                r.phase == qiv::app::RootPhase::RecoveryRequired) {
+                ImGui::Spacing();
+                const bool severe = r.phase == qiv::app::RootPhase::RecoveryRequired ||
+                                    r.error_code == qiv::app::RootErrorCode::StockMissing ||
+                                    r.error_code == qiv::app::RootErrorCode::AmbiguousPair ||
+                                    r.error_code == qiv::app::RootErrorCode::Incompatible;
+                const ImVec4 banner_col = severe
+                                              ? ImVec4(0.84f, 0.18f, 0.18f, 1.0f)
+                                              : ImVec4(0.84f, 0.52f, 0.08f, 1.0f);
+                const char* guide = root_error_guidance_text(r.error_code);
+                if (guide[0] != '\0') {
+                    ImGui::TextColored(banner_col, "%s", guide);
+                } else if (r.phase == qiv::app::RootPhase::Degraded) {
+                    ImGui::TextColored(
+                        banner_col,
+                        "Developer mode is degraded. Your developer workspace is preserved; repair or switch to Stock without wiping user writes.");
+                }
+                if (!r.status_detail.empty() && r.status_detail != guide) {
+                    ImGui::TextWrapped("%s", r.status_detail.c_str());
+                }
+            } else if (!r.in_progress && !r.status_detail.empty()) {
+                ImGui::Spacing();
+                ImGui::TextDisabled("%s", r.status_detail.c_str());
+            }
+
+            if (r.in_progress) {
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+                static constexpr std::array<qiv::app::RootProgressStage, 5> kSteps = {
+                    qiv::app::RootProgressStage::CheckingCompatibility,
+                    qiv::app::RootProgressStage::VerifyingDownload,
+                    qiv::app::RootProgressStage::PreparingWorkspace,
+                    qiv::app::RootProgressStage::StartingAndroid,
+                    qiv::app::RootProgressStage::CheckingRuntime,
+                };
+                if (r.progress_stage == qiv::app::RootProgressStage::ReturningToStock ||
+                    r.progress_stage == qiv::app::RootProgressStage::RemovingWorkspace) {
+                    ImGui::TextColored(
+                        ImVec4(0.08f, 0.45f, 0.82f, 1.0f),
+                        "Stage: %s",
+                        root_progress_stage_label(r.progress_stage));
+                } else {
+                    int active_step = -1;
+                    for (size_t i = 0u; i < kSteps.size(); ++i) {
+                        if (kSteps[i] == r.progress_stage) {
+                            active_step = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                    for (size_t i = 0u; i < kSteps.size(); ++i) {
+                        if (i > 0u) {
+                            ImGui::SameLine(0.0f, 6.0f * sc);
+                            ImGui::TextDisabled(">");
+                            ImGui::SameLine(0.0f, 6.0f * sc);
+                        }
+                        const bool is_cur = (static_cast<int>(i) == active_step);
+                        const bool is_done = (active_step >= 0 && static_cast<int>(i) < active_step);
+                        if (is_cur) {
+                            ImGui::TextColored(ImVec4(0.08f, 0.45f, 0.82f, 1.0f), "%s",
+                                               root_progress_stage_label(kSteps[i]));
+                        } else if (is_done) {
+                            ImGui::TextColored(ImVec4(0.10f, 0.62f, 0.28f, 1.0f), "%s",
+                                               root_progress_stage_label(kSteps[i]));
+                        } else {
+                            ImGui::TextDisabled("%s", root_progress_stage_label(kSteps[i]));
+                        }
+                    }
+                }
+                if (r.bytes_total > 0u) {
+                    const float frac = std::clamp(
+                        static_cast<float>(r.bytes_done) / static_cast<float>(r.bytes_total),
+                        0.0f, 1.0f);
+                    char ov[96]{};
+                    std::snprintf(
+                        ov, sizeof(ov), "%.2f / %.2f MiB",
+                        bytes_to_mib(r.bytes_done), bytes_to_mib(r.bytes_total));
+                    ImGui::ProgressBar(frac, ImVec2(-1.0f, 20.0f * sc), ov);
+                }
+                if (!r.status_detail.empty()) {
+                    ImGui::TextWrapped("%s", r.status_detail.c_str());
+                }
+                ImGui::Spacing();
+                if (ImGui::Button("Cancel##root_cancel", ImVec2(110.0f * sc, 28.0f * sc))) {
+                    state.pending_ui_action.kind = HudUiActionKind::CancelRootOperation;
+                    state.pending_ui_action.target_instance_id =
+                        d.instance_id.empty() ? state.active_instance_id : d.instance_id;
+                }
+            } else {
+                ImGui::Spacing();
+                const char* install_lbl = (r.retryable && r.error_code != qiv::app::RootErrorCode::None)
+                                              ? "Retry Magisk setup & restart##root_enable"
+                                              : "Install Magisk & restart##root_enable";
+                ImGui::BeginDisabled(!can_trigger_enable_root(r));
+                if (primary_accent_button(install_lbl, ImVec2(210.0f * sc, 30.0f * sc))) {
+                    open_root_confirm_popup_ = true;
+                    root_confirm_checked_ = false;
+                    root_confirm_instance_uuid_ = r.instance_uuid;
+                }
+                ImGui::EndDisabled();
+
+                if (r.running_mode == qiv::app::RootRunningMode::Developer ||
+                    r.selected_mode == qiv::app::RootMode::Developer) {
+                    ImGui::SameLine(0.0f, 8.0f * sc);
+                    if (ImGui::Button("Return to stock & restart##root_stock_restart",
+                                      ImVec2(205.0f * sc, 30.0f * sc))) {
+                        state.pending_ui_action.kind = HudUiActionKind::ReturnToStockAndRestart;
+                        state.pending_ui_action.target_instance_id =
+                            d.instance_id.empty() ? state.active_instance_id : d.instance_id;
+                    }
+                }
+
+                if (can_trigger_boot_stock_offline(r)) {
+                    ImGui::Spacing();
+                    if (ImGui::Button("Boot stock now (offline)##root_boot_stock",
+                                      ImVec2(200.0f * sc, 28.0f * sc))) {
+                        state.pending_ui_action.kind = HudUiActionKind::BootStockNowOffline;
+                        state.pending_ui_action.target_instance_id =
+                            d.instance_id.empty() ? state.active_instance_id : d.instance_id;
+                    }
+                    ImGui::SameLine(0.0f, 8.0f * sc);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextDisabled("Works offline without .developer/, ADB, or network.");
+                }
+
+                ImGui::Spacing();
+                ImGui::BeginDisabled(!can_trigger_remove_dev_workspace(r));
+                if (ImGui::Button("Remove developer workspace##root_remove_ws",
+                                  ImVec2(215.0f * sc, 28.0f * sc))) {
+                    open_root_remove_popup_ = true;
+                    root_remove_checked_ = false;
+                    root_remove_instance_uuid_ = r.instance_uuid;
+                }
+                ImGui::EndDisabled();
+                if (!can_trigger_remove_dev_workspace(r) && r.has_developer_workspace) {
+                    ImGui::SameLine(0.0f, 8.0f * sc);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextDisabled("Stop this instance before removing its developer workspace.");
+                }
+
+                ImGui::SameLine(0.0f, 8.0f * sc);
+                if (ImGui::Button("Export diagnostic report##root_export_diag",
+                                  ImVec2(190.0f * sc, 28.0f * sc))) {
+                    state.pending_ui_action.kind = HudUiActionKind::ExportRootDiagnostic;
+                    state.pending_ui_action.target_instance_id =
+                        d.instance_id.empty() ? state.active_instance_id : d.instance_id;
+                }
+            }
         }
         ImGui::EndChild();
     }
@@ -3380,6 +3605,7 @@ void ImGuiOverlay::render(
     }
 
     render_gms_modal(state);
+    render_root_modals(state);
     render_toast(state);
 
     ImGui::Render();
@@ -3658,6 +3884,298 @@ std::string generate_random_luhn_imei() noexcept {
     }
     imei.push_back(static_cast<char>('0' + ((10 - (sum % 10)) % 10)));
     return imei;
+}
+
+namespace {
+
+bool contains_host_path_marker(std::string_view sv) noexcept {
+    if (sv.find(":\\") != std::string_view::npos ||
+        sv.find(":/") != std::string_view::npos ||
+        sv.find("\\\\") != std::string_view::npos) {
+        return true;
+    }
+    return contains_case_insensitive(sv, "%LOCALAPPDATA%") ||
+           contains_case_insensitive(sv, "%USERPROFILE%");
+}
+
+std::string sanitize_summary_field(std::string_view sv, std::string_view fallback) {
+    if (sv.empty()) {
+        return std::string(fallback);
+    }
+    if (contains_host_path_marker(sv)) {
+        return std::string(fallback);
+    }
+    std::string out;
+    out.reserve(std::min<size_t>(sv.size(), 96u));
+    for (size_t i = 0u; i < sv.size() && out.size() < 96u; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(sv[i]);
+        if (ch >= 0x20u && ch != 0x7Fu) {
+            out.push_back(static_cast<char>(ch));
+        }
+    }
+    return out.empty() ? std::string(fallback) : out;
+}
+
+std::string format_gib(uint64_t bytes) {
+    const double gib = static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
+    char buf[48]{};
+    std::snprintf(buf, sizeof(buf), "%.2f GiB", gib);
+    return buf;
+}
+
+} // namespace
+
+const char* root_running_mode_label(qiv::app::RootRunningMode m) noexcept {
+    switch (m) {
+        case qiv::app::RootRunningMode::Stock:     return "Stock";
+        case qiv::app::RootRunningMode::Developer: return "Developer";
+        case qiv::app::RootRunningMode::Stopped:   return "Stopped";
+        case qiv::app::RootRunningMode::Unknown:   return "Status unknown";
+    }
+    return "Status unknown";
+}
+
+const char* root_selected_mode_label(qiv::app::RootMode m) noexcept {
+    switch (m) {
+        case qiv::app::RootMode::Stock:     return "Stock";
+        case qiv::app::RootMode::Developer: return "Developer";
+    }
+    return "Stock";
+}
+
+const char* root_phase_label(qiv::app::RootPhase p) noexcept {
+    switch (p) {
+        case qiv::app::RootPhase::Off:              return "Off";
+        case qiv::app::RootPhase::Preparing:        return "Preparing";
+        case qiv::app::RootPhase::Booting:          return "Booting";
+        case qiv::app::RootPhase::Verifying:        return "Verifying";
+        case qiv::app::RootPhase::Active:           return "Active";
+        case qiv::app::RootPhase::Degraded:         return "Degraded";
+        case qiv::app::RootPhase::Restoring:        return "Restoring";
+        case qiv::app::RootPhase::RecoveryRequired: return "Recovery required";
+    }
+    return "Off";
+}
+
+const char* root_runtime_evidence_label(
+    qiv::app::RootRuntimeState state, bool stale) noexcept {
+    if (stale) {
+        return "Stale \xE2\x80\x94 rechecking";
+    }
+    switch (state) {
+        case qiv::app::RootRuntimeState::Responding:   return "Responding";
+        case qiv::app::RootRuntimeState::Absent:       return "Absent";
+        case qiv::app::RootRuntimeState::Incompatible: return "Incompatible";
+        case qiv::app::RootRuntimeState::Unknown:      return "Status unknown";
+    }
+    return "Status unknown";
+}
+
+const char* root_manager_evidence_label(
+    qiv::app::RootManagerState state, bool stale) noexcept {
+    if (stale) {
+        return "Stale \xE2\x80\x94 rechecking";
+    }
+    switch (state) {
+        case qiv::app::RootManagerState::Verified:     return "Verified";
+        case qiv::app::RootManagerState::Absent:       return "Absent";
+        case qiv::app::RootManagerState::Incompatible: return "Incompatible";
+        case qiv::app::RootManagerState::Unknown:      return "Status unknown";
+    }
+    return "Status unknown";
+}
+
+const char* root_progress_stage_label(qiv::app::RootProgressStage s) noexcept {
+    switch (s) {
+        case qiv::app::RootProgressStage::Idle:                  return "Idle";
+        case qiv::app::RootProgressStage::CheckingCompatibility: return "Checking compatibility";
+        case qiv::app::RootProgressStage::VerifyingDownload:     return "Verifying download";
+        case qiv::app::RootProgressStage::PreparingWorkspace:    return "Preparing workspace";
+        case qiv::app::RootProgressStage::StartingAndroid:       return "Starting Android";
+        case qiv::app::RootProgressStage::CheckingRuntime:       return "Checking runtime";
+        case qiv::app::RootProgressStage::ReturningToStock:      return "Returning to stock";
+        case qiv::app::RootProgressStage::RemovingWorkspace:     return "Removing workspace";
+    }
+    return "Idle";
+}
+
+const char* root_error_guidance_text(qiv::app::RootErrorCode code) noexcept {
+    switch (code) {
+        case qiv::app::RootErrorCode::None:
+            return "";
+        case qiv::app::RootErrorCode::RuntimeUnavailable:
+            return "Root runtime did not respond. Retry activation or use Boot stock now (offline).";
+        case qiv::app::RootErrorCode::ManagerUnavailable:
+            return "Root manager app is missing or unverified. Reinstall the approved manager inside Developer mode or boot Stock offline.";
+        case qiv::app::RootErrorCode::Incompatible:
+            return "Installed images do not match the approved developer tuple. Boot Stock offline or update to a matching build.";
+        case qiv::app::RootErrorCode::AmbiguousPair:
+            return "Developer workspace metadata is inconsistent. Use Boot stock now (offline) to recover safely without wiping Stock.";
+        case qiv::app::RootErrorCode::Busy:
+            return "This instance is busy or still running. Wait for it to finish or stop it gracefully and retry.";
+        case qiv::app::RootErrorCode::Timeout:
+            return "Timed out waiting for the instance to stop or respond. Close it manually and retry.";
+        case qiv::app::RootErrorCode::StockMissing:
+            return "Stock instance disk is missing. QivPlayer did not recreate a replacement disk; restore your Stock files or create a new instance.";
+    }
+    return "Root operation failed. Use Boot stock now (offline) to return safely.";
+}
+
+std::string format_root_confirmation_summary(const HudRootUiState& s) {
+    const std::string name = sanitize_summary_field(s.instance_display_name, "Android Device");
+    const std::string uuid = sanitize_summary_field(s.instance_uuid, "unknown");
+    const std::string build = sanitize_summary_field(s.build_id, "approved-tuple");
+    const std::string magisk = sanitize_summary_field(s.magisk_version, "31.1");
+    const std::string qivroot = sanitize_summary_field(s.qivroot_version, "");
+
+    std::string out;
+    out.reserve(640u);
+    out.append("Target instance: ");
+    out.append(name);
+    out.append(" (UUID: ");
+    out.append(uuid);
+    out.append(")\nBuild tuple: ");
+    out.append(build);
+    out.append("\nRoot runtime: Magisk ");
+    out.append(magisk);
+    if (!qivroot.empty()) {
+        out.append(" | QivRoot ");
+        out.append(qivroot);
+    }
+    out.append("\nEstimated disk space (including recovery copies): ");
+    out.append(format_gib(s.required_disk_bytes));
+    out.append("\n\nThis creates a separate fresh developer workspace. ");
+    out.append("Your Stock instance apps and data stay unrooted and untouched.\n");
+    out.append("Magisk v31.1 uses pre-grant Superuser rules and requires one-time in-app setup ");
+    out.append("after first Developer boot to finalize /data/adb/magisk.");
+    return out;
+}
+
+bool can_trigger_enable_root(const HudRootUiState& s) noexcept {
+    return s.supported_launch &&
+           s.tuple_supported &&
+           !s.in_progress &&
+           s.error_code != qiv::app::RootErrorCode::StockMissing;
+}
+
+bool can_trigger_boot_stock_offline(const HudRootUiState& s) noexcept {
+    return s.has_developer_workspace ||
+           s.phase == qiv::app::RootPhase::RecoveryRequired ||
+           s.phase == qiv::app::RootPhase::Degraded ||
+           s.selected_mode == qiv::app::RootMode::Developer;
+}
+
+bool can_trigger_remove_dev_workspace(const HudRootUiState& s) noexcept {
+    return s.can_remove_workspace &&
+           s.has_developer_workspace &&
+           !s.in_progress &&
+           s.running_mode == qiv::app::RootRunningMode::Stopped;
+}
+
+void ImGuiOverlay::render_root_modals(HudState& state) {
+    const HudRootUiState& r = state.root_ui;
+    const float sc = dpi_scale_;
+
+    if (open_root_confirm_popup_) {
+        root_confirm_checked_ = false;
+        root_confirm_instance_uuid_ = r.instance_uuid;
+        ImGui::OpenPopup("Enable Developer Root Access##QivRootConfirm");
+        open_root_confirm_popup_ = false;
+    }
+
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const auto [cw, ch] = compute_modal_bounds(vp->WorkSize.x, vp->WorkSize.y, 580.0f, 380.0f, sc);
+    (void)ch;
+    ImGui::SetNextWindowSize(ImVec2(cw, 0.0f), ImGuiCond_Appearing);
+    if (ImGui::BeginPopupModal("Enable Developer Root Access##QivRootConfirm", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (root_confirm_instance_uuid_ != r.instance_uuid) {
+            root_confirm_checked_ = false;
+            root_confirm_instance_uuid_ = r.instance_uuid;
+        }
+        const std::string summary = format_root_confirmation_summary(r);
+        ImGui::TextWrapped("%s", summary.c_str());
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::Checkbox(
+            "I understand root controls all data in this developer workspace and confirm enabling it for this instance",
+            &root_confirm_checked_);
+        ImGui::Spacing();
+        const bool confirm_ok = root_confirm_checked_ && can_trigger_enable_root(r);
+        ImGui::BeginDisabled(!confirm_ok);
+        if (primary_accent_button("Confirm & Enable Root##QivRootConfirmOk",
+                                  ImVec2(190.0f * sc, 30.0f * sc))) {
+            state.pending_ui_action.kind = HudUiActionKind::RequestEnableRoot;
+            state.pending_ui_action.target_instance_id =
+                !state.settings_draft.instance_id.empty()
+                    ? state.settings_draft.instance_id
+                    : state.active_instance_id;
+            root_confirm_checked_ = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel##QivRootConfirmCancel", ImVec2(96.0f * sc, 30.0f * sc))) {
+            root_confirm_checked_ = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    if (open_root_remove_popup_) {
+        root_remove_checked_ = false;
+        root_remove_instance_uuid_ = r.instance_uuid;
+        ImGui::OpenPopup("Remove Developer Workspace?##QivRootRemove");
+        open_root_remove_popup_ = false;
+    }
+
+    const auto [rw, rh] = compute_modal_bounds(vp->WorkSize.x, vp->WorkSize.y, 520.0f, 280.0f, sc);
+    (void)rh;
+    ImGui::SetNextWindowSize(ImVec2(rw, 0.0f), ImGuiCond_Appearing);
+    if (ImGui::BeginPopupModal("Remove Developer Workspace?##QivRootRemove", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (root_remove_instance_uuid_ != r.instance_uuid) {
+            root_remove_checked_ = false;
+            root_remove_instance_uuid_ = r.instance_uuid;
+        }
+        const std::string ws_sz = format_gib(r.developer_workspace_bytes);
+        const std::string name = sanitize_summary_field(r.instance_display_name, "Android Device");
+        ImGui::TextWrapped(
+            "This permanently deletes the isolated developer workspace (%s) for \"%s\" (UUID: %s). "
+            "All apps and data stored inside Developer mode will be lost. Your Stock instance remains untouched.",
+            ws_sz.c_str(),
+            name.c_str(),
+            sanitize_summary_field(r.instance_uuid, "unknown").c_str());
+        ImGui::Spacing();
+        ImGui::Checkbox(
+            "I understand this permanently deletes the developer workspace data and cannot be undone.",
+            &root_remove_checked_);
+        ImGui::Spacing();
+        const bool rm_ok = root_remove_checked_ && can_trigger_remove_dev_workspace(r);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.16f, 0.16f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.12f, 0.12f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        ImGui::BeginDisabled(!rm_ok);
+        if (ImGui::Button("Delete Developer Workspace##QivRootRemoveOk",
+                          ImVec2(215.0f * sc, 30.0f * sc))) {
+            state.pending_ui_action.kind = HudUiActionKind::RemoveDeveloperWorkspace;
+            state.pending_ui_action.target_instance_id =
+                !state.settings_draft.instance_id.empty()
+                    ? state.settings_draft.instance_id
+                    : state.active_instance_id;
+            root_remove_checked_ = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::PopStyleColor(3);
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel##QivRootRemoveCancel", ImVec2(96.0f * sc, 30.0f * sc))) {
+            root_remove_checked_ = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 }
 
 } // namespace qiv::shell

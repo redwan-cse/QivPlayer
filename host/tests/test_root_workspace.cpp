@@ -1416,3 +1416,199 @@ TEST_CASE("InstanceLock binds to instance id and UUID and RootWorkspaceStore rej
     CHECK(moved_a.instance_id().empty());
     CHECK(moved_a.instance_uuid().empty());
 }
+
+TEST_CASE("parse_guest_uptime_ms parses /proc/uptime cleanly and rejects malformed output",
+          "[root_workspace][phase7b8]") {
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("123.45 456.78\n");
+        REQUIRE(r.has_value());
+        CHECK(*r == 123450u);
+    }
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("0.00 0.00");
+        REQUIRE(r.has_value());
+        CHECK(*r == 0u);
+    }
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("123.4 0");
+        REQUIRE(r.has_value());
+        CHECK(*r == 123400u);
+    }
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("123.456 0");
+        REQUIRE(r.has_value());
+        CHECK(*r == 123456u);
+    }
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("42 99");
+        REQUIRE(r.has_value());
+        CHECK(*r == 42000u);
+    }
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("12.34567 0.00\n");
+        REQUIRE(r.has_value());
+        CHECK(*r == 12345u);
+    }
+    // Reject malformed inputs and overflow (> UINT64_MAX / 1000).
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("   \n").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("-1.00 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("+1.00 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("abc 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("12. 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms(".50 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("12.3a 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("18446744073709552.00 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("18446744073709551.616 0.00").has_value());
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("18446744073709551.615 0.00");
+        REQUIRE(r.has_value());
+        CHECK(*r == UINT64_MAX);
+    }
+}
+
+TEST_CASE("build_readonly_status_push_payload enforces 4096 B schema v1 cap and strict loopback serial",
+          "[root_workspace][phase7b8]") {
+    const auto base = make_valid_active_snapshot();
+    const auto expected_json = qiv::app::serialize_root_status_json(base);
+    REQUIRE(expected_json.has_value());
+
+    {
+        auto res = qiv::app::build_readonly_status_push_payload(base, "127.0.0.1:5555");
+        REQUIRE(res.has_value());
+        CHECK(*res == *expected_json);
+        CHECK(res->size() <= qiv::app::kMaxRootStatusJsonBytes);
+    }
+
+    // Invalid snapshot rejected.
+    {
+        auto bad = base;
+        bad.magisk_version = std::nullopt;
+        auto res = qiv::app::build_readonly_status_push_payload(bad, "127.0.0.1:5555");
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == qiv::app::RootErrorCode::Incompatible);
+    }
+
+    // Oversized (> 4096 B) payload rejected.
+    {
+        auto huge = base;
+        huge.build_id.assign(qiv::app::kMaxRootStatusJsonBytes + 32u, 'a');
+        auto res = qiv::app::build_readonly_status_push_payload(huge, "127.0.0.1:5555");
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == qiv::app::RootErrorCode::Incompatible);
+    }
+
+    // Non-loopback and shell-metacharacter serials rejected.
+    for (std::string_view bad_serial : {
+             std::string_view{""},
+             std::string_view{"0.0.0.0:5555"},
+             std::string_view{"192.168.1.10:5555"},
+             std::string_view{"localhost:5555"},
+             std::string_view{"[::1]:5555"},
+             std::string_view{"127.0.0.1:0"},
+             std::string_view{"127.0.0.1:65536"},
+             std::string_view{"127.0.0.1:05555"},
+             std::string_view{"127.0.0.1:"},
+             std::string_view{"127.0.0.1:5555;id"},
+             std::string_view{"127.0.0.1:5555$(id)"},
+             std::string_view{"127.0.0.1:5555\nid"},
+             std::string_view{"127.0.0.1:5555 "},
+             std::string_view{" 127.0.0.1:5555"},
+             std::string_view{"emulator-5554"},
+         }) {
+        INFO("bad_serial=" << bad_serial);
+        auto res = qiv::app::build_readonly_status_push_payload(base, bad_serial);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == qiv::app::RootErrorCode::Incompatible);
+    }
+}
+
+TEST_CASE("RootWorkspaceStore switch_to_stock flips selected_mode to Stock and preserves generation for begin_reopen",
+          "[root_workspace][phase7b8]") {
+    WorkspaceFixture fx("qiv_root_switch_stock");
+    auto store = fx.make_store();
+    const auto lock = fx.mgr.acquire_lock("default");
+    REQUIRE(lock.has_value());
+
+    // Commit gen1 developer workspace and write a sentinel into developer userdata.
+    const std::string boot1 = qiv::app::generate_instance_uuid();
+    auto en = store.begin_enable(
+        *lock, fx.mgr, "default", fx.derived_ramdisk_v1, fx.template_userdata,
+        make_hashes('a'), boot1);
+    REQUIRE(en.has_value());
+    const uint64_t gen1 = *en->pending_generation;
+    auto c1 = store.commit_candidate(*lock, fx.cfg.instance_uuid, boot1, true, true);
+    REQUIRE(c1.has_value());
+    const uint64_t dev_epoch = c1->epoch;
+    CHECK(c1->selected_mode == qiv::app::RootMode::Developer);
+
+    const auto gen1_ud =
+        fx.mgr.developer_instance_dir(fx.cfg.instance_uuid) / "generations" /
+        std::to_string(gen1) / "userdata.ext4.img";
+    write_file_bytes(gen1_ud, "DEV_PERSISTED_DATA");
+
+    // Reject invalid lock.
+    const qiv::app::InstanceLock empty_lock;
+    auto bad_lock_res = store.switch_to_stock(empty_lock, fx.cfg.instance_uuid);
+    REQUIRE_FALSE(bad_lock_res.has_value());
+    CHECK(bad_lock_res.error().code == qiv::app::RootErrorCode::Busy);
+
+    // Switch back to Stock preserving gen1 and incrementing epoch.
+    auto sw = store.switch_to_stock(*lock, fx.cfg.instance_uuid);
+    REQUIRE(sw.has_value());
+    CHECK(sw->selected_mode == qiv::app::RootMode::Stock);
+    CHECK_FALSE(sw->committed_generation.has_value());
+    CHECK(sw->last_committed_generation == gen1);
+    CHECK(sw->epoch > dev_epoch);
+    CHECK(sw->phase == qiv::app::RootPhase::Off);
+    CHECK(read_file_bytes(gen1_ud) == "DEV_PERSISTED_DATA");
+
+    auto boot_pair = store.resolve_boot_pair(fx.mgr, "default", fx.stock_ramdisk);
+    REQUIRE(boot_pair.has_value());
+    CHECK(boot_pair->mode == qiv::app::RootMode::Stock);
+
+    // Reopen gen1 cleanly after switching to Stock.
+    const std::string boot2 = qiv::app::generate_instance_uuid();
+    auto ro = store.begin_reopen(*lock, fx.cfg.instance_uuid, gen1, boot2);
+    REQUIRE(ro.has_value());
+    CHECK(ro->pending_generation == gen1);
+    auto c2 = store.commit_candidate(*lock, fx.cfg.instance_uuid, boot2, true, true);
+    REQUIRE(c2.has_value());
+    CHECK(c2->selected_mode == qiv::app::RootMode::Developer);
+    CHECK(c2->committed_generation == gen1);
+    CHECK(read_file_bytes(gen1_ud) == "DEV_PERSISTED_DATA");
+
+    // Corrupt operation journal fails closed without deleting generations.
+    const auto op_path = fx.mgr.developer_instance_dir(fx.cfg.instance_uuid) / "operation.json";
+    write_file_bytes(op_path, "{corrupt");
+    auto corrupt_sw = store.switch_to_stock(*lock, fx.cfg.instance_uuid);
+    REQUIRE_FALSE(corrupt_sw.has_value());
+    CHECK(corrupt_sw.error().code == qiv::app::RootErrorCode::AmbiguousPair);
+    CHECK(read_file_bytes(gen1_ud) == "DEV_PERSISTED_DATA");
+}
+
+TEST_CASE("RootWorkspaceStore clear_live_status_snapshot deletes regular file and refuses junction parent",
+          "[root_workspace][phase7b8]") {
+    WorkspaceFixture fx("qiv_root_clear_live_chain");
+    auto store = fx.make_store();
+
+    // 1. Valid snapshot is cleared cleanly.
+    const auto ws_dir = fx.mgr.developer_instance_dir(fx.cfg.instance_uuid);
+    const auto snap_path = ws_dir / "live_status.json";
+    write_file_bytes(snap_path, "{\"schema\":1}");
+    REQUIRE(std::filesystem::is_regular_file(snap_path));
+    store.clear_live_status_snapshot(fx.cfg.instance_uuid);
+    CHECK_FALSE(std::filesystem::exists(snap_path));
+
+    // 2. Junction parent under .developer/<uuid> refuses deletion so decoy target survives.
+    const auto decoy_dir = fx.tmp.path / "decoy_live_target";
+    const auto decoy_snap = decoy_dir / "live_status.json";
+    write_file_bytes(decoy_snap, "{\"schema\":1}");
+    std::error_code ec;
+    std::filesystem::remove_all(ws_dir, ec);
+    REQUIRE(create_dir_junction(ws_dir, decoy_dir));
+    fx.tmp.junctions.push_back(ws_dir);
+
+    store.clear_live_status_snapshot(fx.cfg.instance_uuid);
+    CHECK(std::filesystem::is_regular_file(decoy_snap));
+}

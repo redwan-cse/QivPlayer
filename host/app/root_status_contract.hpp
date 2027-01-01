@@ -84,6 +84,17 @@ enum class RootOperationStage : uint8_t {
     Cancelled = 6,
 };
 
+enum class RootProgressStage : uint8_t {
+    Idle = 0,
+    CheckingCompatibility,
+    VerifyingDownload,
+    PreparingWorkspace,
+    StartingAndroid,
+    CheckingRuntime,
+    ReturningToStock,
+    RemovingWorkspace,
+};
+
 struct RootRuntimeObservation {
     RootRuntimeState state = RootRuntimeState::Unknown;
     std::string source = "daemonVersion";

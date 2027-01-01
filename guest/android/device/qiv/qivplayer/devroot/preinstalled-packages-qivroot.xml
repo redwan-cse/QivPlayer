@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
+<!-- Restrict opt-in developer QivRoot strictly to owner user 0 (never profiles or secondary users). -->
+<config>
+    <install-in-user-type package="com.qivplayer.qivroot">
+        <install-in user-type="SYSTEM" />
+        <do-not-install-in user-type="PROFILE" />
+        <do-not-install-in user-type="android.os.usertype.full.SECONDARY" />
+        <do-not-install-in user-type="android.os.usertype.full.GUEST" />
+        <do-not-install-in user-type="android.os.usertype.full.DEMO" />
+        <do-not-install-in user-type="android.os.usertype.full.RESTRICTED" />
+    </install-in-user-type>
+</config>

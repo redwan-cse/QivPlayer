@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Opt-in developer QivRoot support modules (installed only when QIV_DEV_ROOT_APK is set).
+
+sh_binary {
+    name: "qiv_dev_root_provision.sh",
+    src: "qiv_dev_root_provision.sh",
+    system_ext_specific: true,
+}
+
+prebuilt_etc {
+    name: "init.qivplayer.devroot.rc",
+    src: "init.qivplayer.devroot.rc",
+    sub_dir: "init",
+    system_ext_specific: true,
+}
+
+prebuilt_etc {
+    name: "preinstalled-packages-qivroot.xml",
+    src: "preinstalled-packages-qivroot.xml",
+    sub_dir: "sysconfig",
+    product_specific: true,
+}

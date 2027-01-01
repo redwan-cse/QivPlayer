@@ -12,6 +12,9 @@
 #include "app/instance_manager.hpp"
 #include "app/map_geo_client.hpp"
 #include "app/private_adb_supervisor.hpp"
+#include "app/root_catalog.hpp"
+#include "app/root_controller.hpp"
+#include "app/root_workspace.hpp"
 #include "app/ui_prefs.hpp"
 #include "devices/device_set.hpp"
 #include "devices/webcam_capture.hpp"
@@ -32,6 +35,8 @@
 #include "shell/telemetry.hpp"
 #include "shell/win32_window.hpp"
 #include "vmm/adb_key_cpio.hpp"
+#include "vmm/boot_memory.hpp"
+#include "vmm/linux_boot_loader.hpp"
 #include "vmm/vm.hpp"
 
 #include <d3d11.h>
@@ -39,6 +44,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -47,6 +53,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -245,6 +252,191 @@ std::filesystem::path resolve_gms_packer_initramfs_path(const std::filesystem::p
     return std::filesystem::path("build") / "guest" / "gms_packer_initramfs.cpio.gz";
 }
 
+bool copy_utf8_to_clipboard(HWND owner, std::string_view text) noexcept {
+    const std::wstring wide = utf8_to_wide(text);
+    const size_t byte_count = (wide.size() + 1u) * sizeof(wchar_t);
+    if (OpenClipboard(owner) == FALSE) {
+        return false;
+    }
+    if (EmptyClipboard() == FALSE) {
+        (void)CloseClipboard();
+        return false;
+    }
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, byte_count);
+    if (mem == nullptr) {
+        (void)CloseClipboard();
+        return false;
+    }
+    void* dst = GlobalLock(mem);
+    if (dst == nullptr) {
+        (void)GlobalFree(mem);
+        (void)CloseClipboard();
+        return false;
+    }
+    std::memcpy(dst, wide.c_str(), byte_count);
+    (void)GlobalUnlock(mem);
+    if (SetClipboardData(CF_UNICODETEXT, mem) == nullptr) {
+        (void)GlobalFree(mem);
+        (void)CloseClipboard();
+        return false;
+    }
+    (void)CloseClipboard();
+    return true;
+}
+
+bool is_regular_non_reparse_file(const std::filesystem::path& p) noexcept {
+    if (p.empty()) {
+        return false;
+    }
+    const DWORD attrs = GetFileAttributesW(p.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+           (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0u;
+}
+
+uint64_t measure_dir_bytes_bounded(const std::filesystem::path& dir, size_t max_entries = 2048u) noexcept {
+    if (dir.empty()) {
+        return 0u;
+    }
+    const DWORD root_attrs = GetFileAttributesW(dir.c_str());
+    if (root_attrs == INVALID_FILE_ATTRIBUTES ||
+        (root_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u ||
+        (root_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        return 0u;
+    }
+    uint64_t total = 0u;
+    size_t seen = 0u;
+    std::error_code ec;
+    std::filesystem::recursive_directory_iterator it(
+        dir, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::recursive_directory_iterator end;
+    while (!ec && it != end && seen < max_entries) {
+        ++seen;
+        const auto& ep = it->path();
+        const DWORD attrs = GetFileAttributesW(ep.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            it.increment(ec);
+            continue;
+        }
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+                it.disable_recursion_pending();
+            }
+            it.increment(ec);
+            continue;
+        }
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExW(ep.c_str(), GetFileExInfoStandard, &fad) != FALSE) {
+                total += (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+                         static_cast<uint64_t>(fad.nFileSizeLow);
+            }
+        }
+        it.increment(ec);
+    }
+    return total;
+}
+
+std::filesystem::path find_derive_dev_ramdisk_script() {
+    std::error_code ec;
+    const auto exe = current_exe_path();
+    if (!exe.empty()) {
+        std::filesystem::path cur = exe.parent_path();
+        for (int i = 0; i < 5 && !cur.empty(); ++i) {
+            const auto cand = cur / "tools" / "derive_dev_ramdisk.py";
+            if (is_regular_non_reparse_file(cand)) {
+                return cand;
+            }
+            cur = cur.parent_path();
+        }
+    }
+    const auto cwd = std::filesystem::current_path(ec);
+    if (!ec && !cwd.empty()) {
+        const auto cand = cwd / "tools" / "derive_dev_ramdisk.py";
+        if (is_regular_non_reparse_file(cand)) {
+            return cand;
+        }
+    }
+    return {};
+}
+
+std::expected<std::filesystem::path, std::string> derive_dev_ramdisk_via_tool_or_staged(
+    const std::filesystem::path& pristine_ramdisk,
+    const std::filesystem::path& verified_magisk_apk,
+    const std::filesystem::path& out_ramdisk,
+    const qiv::app::RootTupleEntry&,
+    const std::atomic<bool>& cancel) {
+    if (cancel.load(std::memory_order_acquire)) {
+        return std::unexpected("cancelled");
+    }
+    std::filesystem::path staged_derived = pristine_ramdisk.parent_path() / "derived-dev-ramdisk.cpio.gz";
+    if (is_regular_non_reparse_file(staged_derived)) {
+        return staged_derived;
+    }
+    const auto script = find_derive_dev_ramdisk_script();
+    if (script.empty()) {
+        return std::unexpected("developer ramdisk derivation tool not found");
+    }
+    wchar_t py_path[MAX_PATH]{};
+    const DWORD found = SearchPathW(nullptr, L"python.exe", nullptr, MAX_PATH, py_path, nullptr);
+    if (found == 0u || found >= MAX_PATH) {
+        return std::unexpected("python.exe not found on PATH");
+    }
+    const auto out_manifest = out_ramdisk.parent_path() / "derived-manifest.json";
+    std::wstring cmd = quote_win32_arg(py_path) +
+                       L" " + quote_win32_arg(script.wstring()) +
+                       L" --pristine-ramdisk " + quote_win32_arg(pristine_ramdisk.wstring()) +
+                       L" --magisk-apk " + quote_win32_arg(verified_magisk_apk.wstring()) +
+                       L" --out-ramdisk " + quote_win32_arg(out_ramdisk.wstring()) +
+                       L" --out-manifest " + quote_win32_arg(out_manifest.wstring()) +
+                       L" --preinit-device qiv_blk2";
+    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(
+            py_path,
+            cmd_buf.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi) == FALSE) {
+        return std::unexpected("failed starting ramdisk derivation helper");
+    }
+    CloseHandle(pi.hThread);
+    DWORD exit_code = 1u;
+    bool cancelled = false;
+    for (;;) {
+        if (cancel.load(std::memory_order_acquire)) {
+            cancelled = true;
+            // Strictly terminates the local derive_dev_ramdisk.py helper child we just spawned; never a VM session.
+            (void)TerminateProcess(pi.hProcess, 1u);
+            (void)WaitForSingleObject(pi.hProcess, 2000u);
+            break;
+        }
+        const DWORD wait_res = WaitForSingleObject(pi.hProcess, 100u);
+        if (wait_res == WAIT_OBJECT_0) {
+            (void)GetExitCodeProcess(pi.hProcess, &exit_code);
+            break;
+        }
+        if (wait_res != WAIT_TIMEOUT) {
+            break;
+        }
+    }
+    CloseHandle(pi.hProcess);
+    if (cancelled) {
+        return std::unexpected("cancelled");
+    }
+    if (exit_code != 0u || !is_regular_non_reparse_file(out_ramdisk)) {
+        return std::unexpected("ramdisk derivation helper exited with error");
+    }
+    return out_ramdisk;
+}
+
 bool spawn_qivplayer_helper_window(
     const std::filesystem::path& android_dir,
     const std::filesystem::path& instances_dir,
@@ -286,6 +478,22 @@ bool spawn_qivplayer_helper_window(
     return true;
 }
 
+bool paths_equal_weakly_canonical(
+    const std::filesystem::path& a,
+    const std::filesystem::path& b) noexcept {
+    if (a.empty() || b.empty()) {
+        return false;
+    }
+    std::error_code ec1;
+    std::error_code ec2;
+    const auto ca = std::filesystem::weakly_canonical(a, ec1);
+    const auto cb = std::filesystem::weakly_canonical(b, ec2);
+    if (ec1 || ec2) {
+        return false;
+    }
+    return ca == cb;
+}
+
 bool spawn_qivplayer_instance_process(
     const std::filesystem::path& android_dir,
     const std::filesystem::path& instances_dir,
@@ -295,19 +503,27 @@ bool spawn_qivplayer_instance_process(
     uint32_t wait_pid = 0u,
     bool uncapped = false,
     const std::filesystem::path& keymap_path = {},
-    uint32_t reboot_count = 0u) {
+    uint32_t reboot_count = 0u,
+    bool force_stock_offline = false,
+    std::string_view activate_root_pending_boot_id = {},
+    HANDLE* out_process_handle = nullptr) {
+    if (out_process_handle != nullptr) {
+        *out_process_handle = nullptr;
+    }
     const auto exe = current_exe_path();
     if (exe.empty()) {
         return false;
     }
+    const auto default_android = default_android_dir_guess();
+    const auto default_kernel = std::filesystem::path("build") / "guest" / "bzImage";
     std::wstring cmd = quote_win32_arg(exe.wstring());
-    if (!android_dir.empty()) {
+    if (!android_dir.empty() && !paths_equal_weakly_canonical(android_dir, default_android)) {
         cmd += L" --android-dir " + quote_win32_arg(android_dir.wstring());
     }
     if (!instances_dir.empty()) {
         cmd += L" --instances-dir " + quote_win32_arg(instances_dir.wstring());
     }
-    if (!kernel_path.empty()) {
+    if (!kernel_path.empty() && !paths_equal_weakly_canonical(kernel_path, default_kernel)) {
         cmd += L" --kernel " + quote_win32_arg(kernel_path.wstring());
     }
     if (!gms_overlay_override.empty()) {
@@ -324,6 +540,13 @@ bool spawn_qivplayer_instance_process(
     }
     if (!keymap_path.empty()) {
         cmd += L" --keymap " + quote_win32_arg(keymap_path.wstring());
+    }
+    if (force_stock_offline) {
+        cmd += L" --force-stock-offline";
+    }
+    if (!activate_root_pending_boot_id.empty()) {
+        cmd += L" --activate-root-pending " +
+               quote_win32_arg(utf8_to_wide(activate_root_pending_boot_id));
     }
     cmd += L" --instance " + quote_win32_arg(utf8_to_wide(instance_id));
 
@@ -346,7 +569,11 @@ bool spawn_qivplayer_instance_process(
         return false;
     }
     CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    if (out_process_handle != nullptr) {
+        *out_process_handle = pi.hProcess;
+    } else {
+        CloseHandle(pi.hProcess);
+    }
     return true;
 }
 
@@ -588,6 +815,9 @@ struct CliOptions {
     bool ram_mb_explicit = false;
     bool vcpus_explicit = false;
     bool cmdline_explicit = false;
+    bool android_dir_explicit = false;
+    bool force_stock_offline = false;
+    std::string activate_root_pending_boot_id;
     qiv::app::HeadlessOptions headless_opts{};
 };
 
@@ -625,6 +855,8 @@ void print_usage() {
         "  --blk <path>[:ro]       Attach paravirtualized block disk (repeatable; append :ro)\n"
         "  --adb-port <port>       Loopback 127.0.0.1 ADB port (default: 5555; 0 disables ADB)\n"
         "  --no-adb                Disable host loopback ADB bridge for this session (0 sockets)\n"
+        "  --force-stock-offline   Boot Stock bypassing .developer/ metadata (recovery; never recreates missing Stock)\n"
+        "  --activate-root-pending <uuid> Internal managed launch flag to verify and commit a Published developer candidate\n"
         "  --timeout-ms <ms>       Auto-stop headless VM after <ms> milliseconds\n"
         "  --benchmark-frames <N>  Render N frames, print telemetry & verify gates\n"
         "  --uncapped              Disable VSync (enable DXGI tearing if supported)\n"
@@ -733,6 +965,7 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 return false;
             }
             out.android_dir = argv[++i];
+            out.android_dir_explicit = true;
         } else if (arg == "--keymap") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --keymap\n");
@@ -881,6 +1114,19 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
         } else if (arg == "--in-process-gpu") {
             out.in_process_gpu = true;
 #endif
+        } else if (arg == "--force-stock-offline") {
+            out.force_stock_offline = true;
+        } else if (arg == "--activate-root-pending") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --activate-root-pending\n");
+                return false;
+            }
+            const std::string_view boot_uuid = argv[++i];
+            if (!qiv::app::is_valid_root_contract_uuid(boot_uuid)) {
+                std::fprintf(stderr, "Invalid UUID for --activate-root-pending\n");
+                return false;
+            }
+            out.activate_root_pending_boot_id = std::string(boot_uuid);
         } else if (arg == "--benchmark-frames") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --benchmark-frames\n");
@@ -894,6 +1140,23 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
             out.benchmark_frames = *val;
         } else {
             std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+            return false;
+        }
+    }
+    if (out.force_stock_offline && !out.activate_root_pending_boot_id.empty()) {
+        std::fprintf(stderr, "--force-stock-offline and --activate-root-pending are mutually exclusive\n");
+        return false;
+    }
+    if (out.force_stock_offline || !out.activate_root_pending_boot_id.empty()) {
+        if (out.headless ||
+            !out.userdata_img_override.empty() ||
+            !out.headless_opts.kernel_path.empty() ||
+            !out.headless_opts.initramfs_path.empty() ||
+            out.cmdline_explicit ||
+            !out.headless_opts.blk_disks.empty() ||
+            !out.gms_overlay_path.empty() ||
+            out.android_dir_explicit) {
+            std::fprintf(stderr, "Managed root flags cannot be combined with --headless or raw CLI overrides\n");
             return false;
         }
     }
@@ -1602,6 +1865,11 @@ int main(int argc, char** argv) {
         std::unique_ptr<qiv::devices::DeviceSet> devices;
         std::unique_ptr<qiv::app::PrivateAdbSupervisor> adb_supervisor;
         std::filesystem::path direct_adb_temp_dir;
+        qiv::app::RootMode active_root_mode = qiv::app::RootMode::Stock;
+        uint64_t active_root_generation = 0u;
+        std::string active_boot_id;
+        std::string active_root_tuple_id;
+        bool is_pending_root_activation = false;
 
         VmBootResult() = default;
         VmBootResult(const VmBootResult&) = delete;
@@ -1674,6 +1942,30 @@ int main(int argc, char** argv) {
 
     // Declared AFTER presenter and swapchain so any early return cancels/joins safely before teardown.
     qiv::app::BootWorker<VmBootResult> boot_worker;
+    qiv::app::RootWorkspaceStore root_workspace_store(instance_mgr.developer_root());
+    qiv::app::RootActivationController root_controller;
+    const std::filesystem::path root_cache_dir =
+        (instances_root.filename() == "instances")
+            ? (instances_root.parent_path() / "root-cache")
+            : (instances_root / "root-cache");
+    qiv::app::RootMode active_root_mode = qiv::app::RootMode::Stock;
+    uint64_t active_root_generation = 0u;
+    std::string active_boot_id;
+    std::string active_root_tuple_id;
+    bool active_root_pending_activation = false;
+    std::atomic<bool> active_root_committed{false};
+    struct LiveRootProbeState {
+        std::mutex mu;
+        bool has_observation = false;
+        qiv::app::RootProbeObservation obs{};
+        std::chrono::steady_clock::time_point observed_at{};
+        qiv::app::RootPhase phase = qiv::app::RootPhase::Off;
+        qiv::app::RootErrorCode error_code = qiv::app::RootErrorCode::None;
+        bool retryable = false;
+    } live_root_probe;
+    bool dev_root_probe_started = false;
+    std::atomic<bool> dev_root_probe_cancel{false};
+    std::thread dev_root_probe_thread;
     bool boot_adopted = false;
     bool boot_failed = false;
     std::chrono::steady_clock::time_point boot_android_start{};
@@ -1687,6 +1979,7 @@ int main(int argc, char** argv) {
 
         (void)boot_worker.start(
             [opts_copy = opts,
+             launch_mode_copy = launch_mode,
              hardware_copy = hardware,
              adapter_info_copy = adapter_info,
              instances_root_copy = instances_root,
@@ -1698,10 +1991,44 @@ int main(int argc, char** argv) {
              &presenter](qiv::app::BootProgressSink& sink,
                          const std::atomic<bool>& cancel)
                 -> std::expected<VmBootResult, std::string> {
+                class InMemoryVerifiedLoader final : public qiv::vmm::VerifiedLoader {
+                public:
+                    InMemoryVerifiedLoader(
+                        std::vector<uint8_t> bzimage,
+                        std::vector<std::byte> initramfs,
+                        std::string cmdline,
+                        uint32_t vcpu_count,
+                        uint64_t committed_ram_bytes)
+                        : bzimage_(std::move(bzimage)),
+                          initramfs_(std::move(initramfs)),
+                          cmdline_(std::move(cmdline)),
+                          vcpu_count_(vcpu_count),
+                          committed_ram_bytes_(committed_ram_bytes) {}
+
+                    [[nodiscard]] std::expected<qiv::vmm::LinuxBootResult, std::string> load(
+                        qiv::vmm::BootMemory mem) override {
+                        return qiv::vmm::load_linux_64bit_from_bytes(
+                            mem,
+                            std::as_bytes(std::span<const uint8_t>(bzimage_)),
+                            initramfs_,
+                            cmdline_,
+                            vcpu_count_,
+                            committed_ram_bytes_);
+                    }
+
+                private:
+                    std::vector<uint8_t> bzimage_;
+                    std::vector<std::byte> initramfs_;
+                    std::string cmdline_;
+                    uint32_t vcpu_count_ = 2u;
+                    uint64_t committed_ram_bytes_ = 0u;
+                };
+
                 VmBootResult out{};
                 qiv::app::InstanceManager worker_mgr(instances_root_copy);
                 auto hopts = opts_copy.headless_opts;
                 std::optional<qiv::app::AndroidLaunchPlan> android_plan;
+                std::optional<qiv::app::VerifiedManagedBootArtifacts> verified_artifacts;
 
                 sink.update(qiv::app::BootStage::PreparingInstance, 0.12f,
                             "Preparing Android 16 instance...");
@@ -1721,9 +2048,36 @@ int main(int argc, char** argv) {
                         std::error_code def_ec;
                         const bool default_cfg_exists =
                             std::filesystem::is_regular_file(worker_mgr.config_path("default"), def_ec) && !def_ec;
-                        const bool should_ensure_default =
-                            (target_id == "default") &&
-                            (default_cfg_exists || worker_mgr.list_instances().empty());
+                        def_ec.clear();
+                        const bool default_userdata_exists =
+                            std::filesystem::is_regular_file(worker_mgr.userdata_path("default"), def_ec) && !def_ec;
+                        bool default_has_developer_dir = false;
+                        if (default_cfg_exists && !default_userdata_exists) {
+                            if (const auto def_cfg = worker_mgr.load_instance("default");
+                                def_cfg.has_value() && qiv::app::is_valid_instance_uuid(def_cfg->instance_uuid)) {
+                                const auto dev_dir = worker_mgr.developer_instance_dir(def_cfg->instance_uuid);
+                                const DWORD dev_attrs = GetFileAttributesW(dev_dir.c_str());
+                                if (dev_attrs != INVALID_FILE_ATTRIBUTES) {
+                                    default_has_developer_dir = true;
+                                } else {
+                                    const DWORD err = GetLastError();
+                                    default_has_developer_dir =
+                                        (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND);
+                                }
+                            } else {
+                                default_has_developer_dir = true;
+                            }
+                        }
+                        const bool should_ensure_default = qiv::app::should_bootstrap_default_instance(
+                            qiv::app::DefaultBootstrapInputs{
+                                .target_id = target_id,
+                                .default_cfg_exists = default_cfg_exists,
+                                .default_userdata_exists = default_userdata_exists,
+                                .instances_empty = worker_mgr.list_instances().empty(),
+                                .force_stock_offline = opts_copy.force_stock_offline,
+                                .activating_root_pending = !opts_copy.activate_root_pending_boot_id.empty(),
+                                .default_has_developer_dir = default_has_developer_dir,
+                            });
                         std::expected<qiv::app::InstanceConfig, std::string> cfg_res =
                             should_ensure_default
                                 ? worker_mgr.ensure_default_instance(
@@ -1783,11 +2137,187 @@ int main(int argc, char** argv) {
                                 "[QivPolicy] Experimental Google Play overlay is disabled in public production "
                                 "builds; booting clean AOSP base.\n");
                         }
+
+                        const bool dev_root_allowed = qiv::app::is_developer_root_allowed_for_launch(
+                            qiv::app::DeveloperLaunchEligibilityInputs{
+                                .launch_mode = launch_mode_copy,
+                                .headless = opts_copy.headless,
+                                .has_userdata_override = !opts_copy.userdata_img_override.empty(),
+                                .has_kernel_override = !opts_copy.headless_opts.kernel_path.empty(),
+                                .has_initramfs_override = !opts_copy.headless_opts.initramfs_path.empty(),
+                                .has_cmdline_override = opts_copy.cmdline_explicit,
+                                .has_blk_override = !opts_copy.headless_opts.blk_disks.empty(),
+                                .has_gms_override = !opts_copy.gms_overlay_path.empty(),
+                                .has_explicit_android_dir_override = opts_copy.android_dir_explicit,
+                            });
+
+                        qiv::app::RootWorkspaceStore root_store(worker_mgr.developer_root());
+                        if (opts_copy.force_stock_offline) {
+                            auto stock_verified = qiv::app::prepare_verified_managed_boot_artifacts(
+                                root_store,
+                                worker_mgr,
+                                out.active_instance->id,
+                                opts_copy.android_dir,
+                                {},
+                                kernel_path_copy,
+                                nullptr,
+                                /*force_stock_offline=*/true);
+                            if (!stock_verified.has_value()) {
+                                return std::unexpected(
+                                    "Offline Stock recovery failed (Stock disk was not recreated): " +
+                                    stock_verified.error().message);
+                            }
+                            verified_artifacts = std::move(*stock_verified);
+                            root_store.clear_live_status_snapshot(out.active_instance->instance_uuid);
+                            out.active_root_mode = qiv::app::RootMode::Stock;
+                        } else if (!opts_copy.activate_root_pending_boot_id.empty()) {
+                            if (!dev_root_allowed) {
+                                return std::unexpected(
+                                    "Pending developer activation cannot be launched with headless mode or raw CLI overrides.");
+                            }
+                            if (!qiv::app::is_adb_ready_for_root_activation(
+                                    launch_cfg.adb_enabled, launch_cfg.adb_port)) {
+                                return std::unexpected(
+                                    std::string(qiv::app::kEnableLocalAdbForRootGuidance));
+                            }
+                            if (!active_gms.empty()) {
+                                return std::unexpected(
+                                    "Pending developer activation cannot be launched with a GMS overlay attached.");
+                            }
+                            const auto pair_res = root_store.resolve_pending_boot_pair(
+                                worker_mgr,
+                                out.active_instance->id,
+                                opts_copy.activate_root_pending_boot_id);
+                            if (!pair_res.has_value() || !pair_res->boot_hashes.has_value()) {
+                                return std::unexpected(
+                                    "Pending developer boot pair unavailable: " +
+                                    (pair_res.has_value() ? std::string("missing boot manifest")
+                                                          : pair_res.error().message));
+                            }
+                            const auto& h = *pair_res->boot_hashes;
+                            const qiv::app::RootTupleEntry* approved_tuple =
+                                qiv::app::find_approved_root_tuple_for_hashes(
+                                    h.kernel_sha256,
+                                    h.system_sha256,
+                                    h.vendor_sha256,
+                                    h.ramdisk_sha256,
+                                    h.initial_userdata_sha256);
+                            if (approved_tuple == nullptr) {
+                                return std::unexpected(
+                                    "Pending developer root tuple is not approved by the built-in catalog.");
+                            }
+                            const auto dev_stage_dir =
+                                qiv::app::resolve_developer_stage_dir(opts_copy.android_dir);
+                            auto verified_res = qiv::app::prepare_verified_managed_boot_artifacts(
+                                root_store,
+                                worker_mgr,
+                                out.active_instance->id,
+                                opts_copy.android_dir,
+                                dev_stage_dir,
+                                kernel_path_copy,
+                                approved_tuple,
+                                /*force_stock_offline=*/false,
+                                opts_copy.activate_root_pending_boot_id);
+                            if (!verified_res.has_value()) {
+                                return std::unexpected(
+                                    "Verified pending developer boot preflight failed: " +
+                                    verified_res.error().message);
+                            }
+                            verified_artifacts = std::move(*verified_res);
+                            out.active_root_mode = qiv::app::RootMode::Developer;
+                            out.active_root_generation = verified_artifacts->generation;
+                            out.active_boot_id = opts_copy.activate_root_pending_boot_id;
+                            out.active_root_tuple_id = approved_tuple->tuple_id;
+                            out.is_pending_root_activation = true;
+                        } else {
+                            const auto root_insp = root_store.inspect(out.active_instance->instance_uuid);
+                            if (!root_insp.has_value()) {
+                                return std::unexpected(
+                                    "Failed inspecting developer workspace: " + root_insp.error().message);
+                            }
+                            const bool is_dev_or_recovery =
+                                root_insp->selected_mode == qiv::app::RootMode::Developer ||
+                                root_insp->journal_corrupt ||
+                                root_insp->pointer_ambiguous;
+
+                            if (is_dev_or_recovery) {
+                                if (!dev_root_allowed) {
+                                    return std::unexpected(
+                                        "Developer root mode cannot be launched with headless mode or raw CLI overrides.");
+                                }
+                                if (root_insp->journal_corrupt || root_insp->pointer_ambiguous) {
+                                    return std::unexpected(
+                                        "Developer workspace requires recovery. Use offline Stock recovery before launching.");
+                                }
+                                if (!active_gms.empty()) {
+                                    return std::unexpected(
+                                        "Developer root mode cannot be launched with a GMS overlay attached.");
+                                }
+                                const auto pair_res = root_store.resolve_boot_pair(
+                                    worker_mgr,
+                                    out.active_instance->id,
+                                    opts_copy.android_dir / "android-ramdisk.cpio.gz");
+                                if (!pair_res.has_value() || !pair_res->boot_hashes.has_value()) {
+                                    return std::unexpected(
+                                        "Developer root boot pair unavailable: " +
+                                        (pair_res.has_value() ? std::string("missing boot manifest")
+                                                              : pair_res.error().message));
+                                }
+                                const auto& h = *pair_res->boot_hashes;
+                                const qiv::app::RootTupleEntry* approved_tuple =
+                                    qiv::app::find_approved_root_tuple_for_hashes(
+                                        h.kernel_sha256,
+                                        h.system_sha256,
+                                        h.vendor_sha256,
+                                        h.ramdisk_sha256,
+                                        h.initial_userdata_sha256);
+                                if (approved_tuple == nullptr) {
+                                    return std::unexpected(
+                                        "Developer root tuple is not approved by the built-in catalog.");
+                                }
+                                const auto dev_stage_dir =
+                                    qiv::app::resolve_developer_stage_dir(opts_copy.android_dir);
+                                auto verified_res = qiv::app::prepare_verified_managed_boot_artifacts(
+                                    root_store,
+                                    worker_mgr,
+                                    out.active_instance->id,
+                                    opts_copy.android_dir,
+                                    dev_stage_dir,
+                                    kernel_path_copy,
+                                    approved_tuple,
+                                    /*force_stock_offline=*/false);
+                                if (!verified_res.has_value()) {
+                                    return std::unexpected(
+                                        "Verified developer boot preflight failed: " +
+                                        verified_res.error().message);
+                                }
+                                verified_artifacts = std::move(*verified_res);
+                                out.active_root_mode = qiv::app::RootMode::Developer;
+                                out.active_root_generation = verified_artifacts->generation;
+                                out.active_boot_id = qiv::app::generate_instance_uuid();
+                                out.active_root_tuple_id = approved_tuple->tuple_id;
+                            } else {
+                                auto stock_check = worker_mgr.load_stock_instance_strict(out.active_instance->id);
+                                if (!stock_check.has_value()) {
+                                    return std::unexpected(
+                                        "Stock instance files missing: " + stock_check.error());
+                                }
+                            }
+                        }
+
+                        const std::filesystem::path plan_android_dir =
+                            verified_artifacts.has_value()
+                                ? verified_artifacts->android_dir
+                                : opts_copy.android_dir;
+                        const std::filesystem::path plan_userdata_path =
+                            verified_artifacts.has_value()
+                                ? verified_artifacts->userdata_img
+                                : worker_mgr.userdata_path(out.active_instance->id);
                         auto plan_res = qiv::app::build_android_launch_plan(
-                            opts_copy.android_dir,
+                            plan_android_dir,
                             kernel_path_copy,
                             launch_cfg,
-                            worker_mgr.userdata_path(out.active_instance->id),
+                            plan_userdata_path,
                             active_gms);
                         if (!plan_res.has_value()) {
                             return std::unexpected(
@@ -1798,6 +2328,33 @@ int main(int argc, char** argv) {
                             !active_gms.empty() && !out.active_instance->gms_ever_booted;
                         hopts.adb_port = android_plan->adb_port;
                         out.launch_instance_cfg = std::move(launch_cfg);
+
+                        if (!verified_artifacts.has_value() && active_gms.empty() &&
+                            hopts.blk_disks.empty() &&
+                            opts_copy.headless_opts.initramfs_path.empty()) {
+                            if (const auto sp = qiv::app::ensure_userdata_sparse_size(
+                                    android_plan->userdata_img, out.launch_instance_cfg->storage_gb);
+                                !sp.has_value()) {
+                                std::fprintf(stderr, "[QivStorage] Warning: %s\n", sp.error().c_str());
+                            }
+                            auto stock_verified = qiv::app::prepare_verified_managed_boot_artifacts(
+                                root_store,
+                                worker_mgr,
+                                out.active_instance->id,
+                                opts_copy.android_dir,
+                                {},
+                                kernel_path_copy,
+                                nullptr,
+                                /*force_stock_offline=*/true);
+                            if (!stock_verified.has_value()) {
+                                return std::unexpected(
+                                    "Verified Stock boot preflight failed: " +
+                                    stock_verified.error().message);
+                            }
+                            verified_artifacts = std::move(*stock_verified);
+                            root_store.clear_live_status_snapshot(out.active_instance->instance_uuid);
+                            out.active_root_mode = qiv::app::RootMode::Stock;
+                        }
                     } else {
                         qiv::app::InstanceConfig direct_cfg{};
                         if (!opts_copy.android_profile_explicit) {
@@ -1848,7 +2405,9 @@ int main(int argc, char** argv) {
                     }
 
                     hopts.kernel_path = android_plan->kernel_path;
-                    hopts.initramfs_path = android_plan->ramdisk_path;
+                    if (opts_copy.headless_opts.initramfs_path.empty()) {
+                        hopts.initramfs_path = android_plan->ramdisk_path;
+                    }
                     if (!opts_copy.cmdline_explicit) {
                         hopts.cmdline = android_plan->cmdline;
                     }
@@ -1858,14 +2417,15 @@ int main(int argc, char** argv) {
                     if (!opts_copy.ram_mb_explicit) {
                         hopts.ram_mb = android_plan->initial_ram_mb;
                     }
-                    if (out.active_instance.has_value() && out.launch_instance_cfg.has_value()) {
+                    if (!verified_artifacts.has_value() &&
+                        out.active_instance.has_value() && out.launch_instance_cfg.has_value()) {
                         if (const auto sp = qiv::app::ensure_userdata_sparse_size(
                                 android_plan->userdata_img, out.launch_instance_cfg->storage_gb);
                             !sp.has_value()) {
                             std::fprintf(stderr, "[QivStorage] Warning: %s\n", sp.error().c_str());
                         }
                     }
-                    if (hopts.blk_disks.empty()) {
+                    if (!verified_artifacts.has_value() && hopts.blk_disks.empty()) {
                         hopts.blk_disks.push_back({android_plan->system_img, true});
                         hopts.blk_disks.push_back({android_plan->vendor_img, true});
                         hopts.blk_disks.push_back({android_plan->userdata_img, false});
@@ -2079,6 +2639,29 @@ int main(int argc, char** argv) {
                     }
                 };
 
+                std::unique_ptr<InMemoryVerifiedLoader> verified_loader;
+                if (verified_artifacts.has_value()) {
+                    const auto base_rd_bytes = std::as_bytes(
+                        std::span<const uint8_t>(verified_artifacts->verified_ramdisk));
+                    std::vector<std::byte> combined_initramfs;
+                    if (!vcfg.extra_initramfs_cpio.empty()) {
+                        combined_initramfs = qiv::vmm::concat_initramfs_cpio(
+                            base_rd_bytes, vcfg.extra_initramfs_cpio);
+                    } else {
+                        combined_initramfs.assign(base_rd_bytes.begin(), base_rd_bytes.end());
+                    }
+                    vcfg.bzimage_path.clear();
+                    vcfg.initramfs_path.clear();
+                    vcfg.extra_initramfs_cpio.clear();
+                    verified_loader = std::make_unique<InMemoryVerifiedLoader>(
+                        std::move(verified_artifacts->verified_bzimage),
+                        std::move(combined_initramfs),
+                        vcfg.cmdline,
+                        vcfg.vcpu_count,
+                        vcfg.initial_ram_bytes);
+                    vcfg.verified_loader = verified_loader.get();
+                }
+
                 auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
                 if (!vm_res.has_value()) {
                     return std::unexpected("Failed to create guest VM: " + vm_res.error());
@@ -2155,7 +2738,15 @@ int main(int argc, char** argv) {
                                                    : out.angle_backend->create_session_factory();
                 }
 
-                auto ds_res = qiv::devices::DeviceSet::create(*out.vm, dcfg);
+                std::expected<std::unique_ptr<qiv::devices::DeviceSet>, std::string> ds_res =
+                    std::unexpected(std::string("uninitialized DeviceSet"));
+                if (verified_artifacts.has_value()) {
+                    dcfg.blk_disks.clear();
+                    ds_res = qiv::devices::DeviceSet::attach_verified(
+                        *out.vm, dcfg, std::move(verified_artifacts->adopted_blks));
+                } else {
+                    ds_res = qiv::devices::DeviceSet::create(*out.vm, dcfg);
+                }
                 if (!ds_res.has_value()) {
                     return std::unexpected("Failed to attach paravirt devices: " + ds_res.error());
                 }
@@ -2351,12 +2942,438 @@ int main(int argc, char** argv) {
     bool gms_completion_handled = false;
     std::string gms_install_target_id;
     bool restart_on_exit = false;
+    bool restart_force_stock_offline = false;
     uint32_t next_reboot_count = 0u;
     bool vm_exit_handled = false;
 
     std::unique_ptr<BalloonHudWorker> balloon_hud_worker;
     bool slabs_currently_pinned = false;
     bool pending_live_reload_after_boot = false;
+
+    enum class RootPostAction : uint8_t {
+        None = 0,
+        BootStockIfClean,
+        BootStockForceOffline,
+    };
+    struct RootUiDiskSnapshot {
+        std::string instance_id;
+        std::string instance_uuid;
+        std::string display_name;
+        std::optional<qiv::app::RootWorkspaceInspection> inspection;
+        std::optional<qiv::app::RootLiveStatusRead> live_status;
+        bool running_or_restarting = false;
+        uint64_t developer_workspace_bytes = 0u;
+        bool tuple_supported = false;
+        std::string tuple_id;
+        std::string magisk_version;
+        std::string qivroot_version;
+        uint64_t required_disk_bytes = 0u;
+    };
+    class RootUiRefreshWorker {
+    public:
+        RootUiRefreshWorker(
+            qiv::app::InstanceManager& mgr,
+            qiv::app::RootWorkspaceStore& store,
+            std::filesystem::path instances_root_p,
+            std::filesystem::path android_dir_p,
+            std::filesystem::path kernel_path_p,
+            bool periodic_poll)
+            : mgr_(mgr),
+              store_(store),
+              instances_root_(std::move(instances_root_p)),
+              android_dir_(std::move(android_dir_p)),
+              kernel_path_(std::move(kernel_path_p)),
+              periodic_poll_(periodic_poll) {
+            worker_ = std::thread([this]() { run(); });
+        }
+        ~RootUiRefreshWorker() noexcept { stop(); }
+        RootUiRefreshWorker(const RootUiRefreshWorker&) = delete;
+        RootUiRefreshWorker& operator=(const RootUiRefreshWorker&) = delete;
+
+        void request_refresh(const std::string& target_id) {
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                target_id_ = target_id;
+                wake_ = true;
+            }
+            cv_.notify_one();
+        }
+
+        void set_target(const std::string& target_id) {
+            bool changed = false;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (target_id_ != target_id) {
+                    target_id_ = target_id;
+                    wake_ = true;
+                    changed = true;
+                }
+            }
+            if (changed) {
+                cv_.notify_one();
+            }
+        }
+
+        [[nodiscard]] RootUiDiskSnapshot snapshot() const {
+            std::lock_guard<std::mutex> lock(mu_);
+            return latest_;
+        }
+
+        void stop() noexcept {
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (stopped_) {
+                    return;
+                }
+                stopped_ = true;
+                wake_ = true;
+            }
+            cv_.notify_one();
+            if (worker_.joinable()) {
+                try {
+                    worker_.join();
+                } catch (...) {
+                    std::fprintf(stderr, "[QivRoot] Warning: UI refresh worker join threw.\n");
+                }
+            }
+        }
+
+    private:
+        void run() {
+            bool stage_checked = false;
+            bool tuple_supported = false;
+            std::string tuple_id;
+            std::string magisk_version;
+            std::string qivroot_version;
+            uint64_t required_disk_bytes = 0u;
+
+            for (;;) {
+                std::string tid;
+                {
+                    std::unique_lock<std::mutex> lock(mu_);
+                    if (periodic_poll_) {
+                        (void)cv_.wait_for(
+                            lock, std::chrono::seconds(2),
+                            [this]() { return stopped_ || wake_; });
+                    } else {
+                        cv_.wait(lock, [this]() { return stopped_ || wake_; });
+                    }
+                    if (stopped_) {
+                        return;
+                    }
+                    wake_ = false;
+                    tid = target_id_;
+                }
+
+                if (!stage_checked) {
+                    stage_checked = true;
+                    const auto catalog = qiv::app::builtin_approved_root_catalog();
+                    if (!catalog.empty()) {
+                        const auto& entry = catalog.front();
+                        tuple_id = entry.tuple_id;
+                        magisk_version = entry.magisk_version;
+                        qivroot_version = entry.qivroot_apk_sha256.empty() ? "" : "0.1.1";
+                        const auto dev_stage = qiv::app::resolve_developer_stage_dir(android_dir_);
+                        tuple_supported =
+                            is_regular_non_reparse_file(dev_stage / "system.erofs.img") &&
+                            is_regular_non_reparse_file(dev_stage / "vendor.erofs.img") &&
+                            is_regular_non_reparse_file(dev_stage / "android-ramdisk.cpio.gz") &&
+                            is_regular_non_reparse_file(kernel_path_) &&
+                            is_regular_non_reparse_file(android_dir_ / "userdata.ext4.img");
+                        const auto tpl_clean = android_dir_ / "userdata.clean.ext4.img";
+                        const auto tpl_stats = qiv::app::query_userdata_storage_stats(
+                            is_regular_non_reparse_file(tpl_clean)
+                                ? tpl_clean
+                                : (android_dir_ / "userdata.ext4.img"));
+                        const uint64_t base_bytes =
+                            tpl_stats.has_value()
+                                ? std::max<uint64_t>(tpl_stats->allocated_bytes, 512ULL << 20)
+                                : (512ULL << 20);
+                        required_disk_bytes = std::max<uint64_t>(
+                            (2ULL * base_bytes) + entry.magisk_expected_bytes + (512ULL << 20),
+                            2ULL << 30);
+                    }
+                }
+
+                RootUiDiskSnapshot snap{};
+                snap.instance_id = tid;
+                snap.tuple_supported = tuple_supported;
+                snap.tuple_id = tuple_id;
+                snap.magisk_version = magisk_version;
+                snap.qivroot_version = qivroot_version;
+                snap.required_disk_bytes = required_disk_bytes;
+
+                if (!tid.empty()) {
+                    snap.running_or_restarting =
+                        mgr_.is_instance_running(tid) ||
+                        qiv::app::is_ipc_presence_active(
+                            qiv::app::ipc_restarting_event_name(instances_root_, tid));
+                    if (auto cfg = mgr_.load_instance(tid); cfg.has_value()) {
+                        snap.instance_uuid = cfg->instance_uuid;
+                        snap.display_name = cfg->name;
+                        auto insp = store_.inspect(cfg->instance_uuid);
+                        if (insp.has_value()) {
+                            snap.inspection = *insp;
+                            if (insp->has_developer_dir) {
+                                snap.developer_workspace_bytes = measure_dir_bytes_bounded(
+                                    mgr_.developer_root() / cfg->instance_uuid);
+                                auto ls = store_.read_live_status_snapshot(cfg->instance_uuid);
+                                if (ls.has_value() && ls->has_value()) {
+                                    snap.live_status = std::move(**ls);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                std::lock_guard<std::mutex> lock(mu_);
+                latest_ = std::move(snap);
+            }
+        }
+
+        qiv::app::InstanceManager& mgr_;
+        qiv::app::RootWorkspaceStore& store_;
+        std::filesystem::path instances_root_;
+        std::filesystem::path android_dir_;
+        std::filesystem::path kernel_path_;
+        bool periodic_poll_ = false;
+        mutable std::mutex mu_;
+        std::condition_variable cv_;
+        bool stopped_ = false;
+        bool wake_ = false;
+        std::string target_id_;
+        RootUiDiskSnapshot latest_{};
+        std::thread worker_;
+    };
+
+    RootUiRefreshWorker root_ui_worker(
+        instance_mgr,
+        root_workspace_store,
+        instances_root,
+        effective_android_dir,
+        effective_kernel_path,
+        opts.settings_mode);
+
+    struct RootUiStateTracker {
+        std::string last_target_id;
+        std::string active_op_instance_id;
+        bool was_in_progress = false;
+        qiv::app::RootErrorCode last_error_code = qiv::app::RootErrorCode::None;
+        bool last_retryable = false;
+        std::string last_status_detail;
+        RootPostAction pending_post_action = RootPostAction::None;
+    } root_ui_cache;
+
+    auto resolve_root_target_id = [&]() -> std::string {
+        if (opts.settings_mode) {
+            return std::string(settings_target_id);
+        }
+        if (active_instance.has_value()) {
+            return active_instance->id;
+        }
+        return !settings_target_id.empty() ? std::string(settings_target_id) : opts.instance_id;
+    };
+
+    // Pure non-blocking UI update: ZERO filesystem, registry, or Win32 lock queries on render thread.
+    auto refresh_root_ui = [&](bool force_disk_refresh) {
+        const auto ctrl = root_controller.status();
+        const std::string target_id = resolve_root_target_id();
+        const auto now_rc = Clock::now();
+
+        const bool instance_changed = (target_id != root_ui_cache.last_target_id);
+        if (instance_changed) {
+            root_ui_cache.last_target_id = target_id;
+            if (!ctrl.in_progress || root_ui_cache.active_op_instance_id != target_id) {
+                root_ui_cache.last_error_code = qiv::app::RootErrorCode::None;
+                root_ui_cache.last_retryable = false;
+                root_ui_cache.last_status_detail.clear();
+            }
+            root_ui_worker.request_refresh(target_id);
+        } else if (force_disk_refresh) {
+            root_ui_worker.request_refresh(target_id);
+        } else {
+            root_ui_worker.set_target(target_id);
+        }
+
+        const RootUiDiskSnapshot disk = root_ui_worker.snapshot();
+        const bool disk_matches = (disk.instance_id == target_id);
+        const bool op_for_target =
+            ctrl.in_progress && root_ui_cache.active_op_instance_id == target_id;
+
+        qiv::shell::HudRootUiState ui{};
+        ui.supported_launch = qiv::app::is_developer_root_allowed_for_launch(
+            qiv::app::DeveloperLaunchEligibilityInputs{
+                .launch_mode = opts.settings_mode ? qiv::app::LaunchMode::Emulator : launch_mode,
+                .headless = opts.headless,
+                .has_userdata_override = !opts.userdata_img_override.empty(),
+                .has_kernel_override = opts.settings_mode ? false : !opts.headless_opts.kernel_path.empty(),
+                .has_initramfs_override = !opts.headless_opts.initramfs_path.empty(),
+                .has_cmdline_override = opts.cmdline_explicit,
+                .has_blk_override = !opts.headless_opts.blk_disks.empty(),
+                .has_gms_override = !opts.gms_overlay_path.empty(),
+                .has_explicit_android_dir_override = opts.settings_mode ? false : opts.android_dir_explicit,
+            });
+        ui.tuple_supported = disk.tuple_supported;
+        ui.build_id = disk.tuple_id;
+        ui.magisk_version = disk.magisk_version;
+        ui.qivroot_version = disk.qivroot_version;
+        ui.required_disk_bytes = disk.required_disk_bytes;
+        if (disk_matches) {
+            ui.instance_display_name = disk.display_name;
+            ui.instance_uuid = disk.instance_uuid;
+            ui.developer_workspace_bytes = disk.developer_workspace_bytes;
+        }
+        ui.in_progress = op_for_target;
+        if (op_for_target) {
+            ui.progress_stage = ctrl.stage;
+            ui.bytes_done = ctrl.bytes_done;
+            ui.bytes_total = ctrl.bytes_total;
+        }
+
+        const bool target_running_here =
+            !utility_window_mode && active_instance.has_value() &&
+            active_instance->id == target_id && vm != nullptr;
+        const bool target_running_elsewhere =
+            !target_running_here && disk_matches && disk.running_or_restarting;
+        if (target_running_here) {
+            ui.running_mode = (active_root_mode == qiv::app::RootMode::Developer)
+                                  ? qiv::app::RootRunningMode::Developer
+                                  : qiv::app::RootRunningMode::Stock;
+        } else if (target_running_elsewhere) {
+            if (disk.live_status.has_value() &&
+                disk.live_status->file_age_ms < qiv::app::kMaxRootObservationTtlMs &&
+                disk.live_status->snapshot.running_mode != qiv::app::RootRunningMode::Stopped) {
+                ui.running_mode = disk.live_status->snapshot.running_mode;
+            } else {
+                ui.running_mode = qiv::app::RootRunningMode::Unknown;
+            }
+        } else {
+            ui.running_mode = qiv::app::RootRunningMode::Stopped;
+        }
+
+        if (disk_matches && disk.inspection.has_value()) {
+            const auto& insp = *disk.inspection;
+            ui.has_developer_workspace = insp.has_developer_dir;
+            ui.selected_mode = insp.selected_mode;
+            ui.phase = insp.phase;
+            ui.error_code = insp.error_code;
+            if (insp.pending_generation.has_value()) {
+                ui.requested_mode = qiv::app::RootMode::Developer;
+            }
+        }
+        ui.can_remove_workspace = ui.has_developer_workspace &&
+                                  !ctrl.in_progress &&
+                                  ui.running_mode == qiv::app::RootRunningMode::Stopped;
+
+        if (op_for_target) {
+            ui.status_detail = ctrl.detail;
+            switch (ctrl.stage) {
+                case qiv::app::RootProgressStage::CheckingCompatibility:
+                case qiv::app::RootProgressStage::VerifyingDownload:
+                case qiv::app::RootProgressStage::PreparingWorkspace:
+                    ui.phase = qiv::app::RootPhase::Preparing;
+                    ui.requested_mode = qiv::app::RootMode::Developer;
+                    break;
+                case qiv::app::RootProgressStage::StartingAndroid:
+                    ui.phase = qiv::app::RootPhase::Booting;
+                    ui.requested_mode = qiv::app::RootMode::Developer;
+                    break;
+                case qiv::app::RootProgressStage::CheckingRuntime:
+                    ui.phase = qiv::app::RootPhase::Verifying;
+                    ui.requested_mode = qiv::app::RootMode::Developer;
+                    break;
+                case qiv::app::RootProgressStage::ReturningToStock:
+                    ui.phase = qiv::app::RootPhase::Restoring;
+                    ui.requested_mode = qiv::app::RootMode::Stock;
+                    break;
+                case qiv::app::RootProgressStage::RemovingWorkspace:
+                    ui.phase = qiv::app::RootPhase::Restoring;
+                    break;
+                case qiv::app::RootProgressStage::Idle:
+                    break;
+            }
+        } else if (!ctrl.in_progress || root_ui_cache.active_op_instance_id == target_id) {
+            if (root_ui_cache.last_error_code != qiv::app::RootErrorCode::None) {
+                ui.error_code = root_ui_cache.last_error_code;
+                ui.retryable = root_ui_cache.last_retryable;
+            }
+            if (!root_ui_cache.last_status_detail.empty()) {
+                ui.status_detail = root_ui_cache.last_status_detail;
+            }
+        }
+
+        if (target_running_here && ui.running_mode == qiv::app::RootRunningMode::Developer) {
+            std::lock_guard<std::mutex> lock(live_root_probe.mu);
+            if (live_root_probe.has_observation) {
+                const auto age_ms = static_cast<uint64_t>(std::max<int64_t>(
+                    0,
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now_rc - live_root_probe.observed_at)
+                        .count()));
+                const bool stale = age_ms >= qiv::app::kMaxRootObservationTtlMs;
+                ui.runtime_state = live_root_probe.obs.runtime_state;
+                ui.manager_state = live_root_probe.obs.manager_state;
+                ui.runtime_stale = stale;
+                ui.manager_stale = stale;
+                if (!op_for_target && !stale) {
+                    ui.phase = live_root_probe.phase;
+                    if (live_root_probe.error_code != qiv::app::RootErrorCode::None) {
+                        ui.error_code = live_root_probe.error_code;
+                        ui.retryable = live_root_probe.retryable;
+                    }
+                }
+            }
+        } else if (target_running_elsewhere && disk_matches && disk.live_status.has_value() &&
+                   disk.live_status->snapshot.running_mode == qiv::app::RootRunningMode::Developer) {
+            const auto& ls = *disk.live_status;
+            const bool stale = ls.file_age_ms >= qiv::app::kMaxRootObservationTtlMs;
+            ui.runtime_state = ls.snapshot.runtime.state;
+            ui.manager_state = ls.snapshot.manager.state;
+            ui.runtime_stale = stale;
+            ui.manager_stale = stale;
+            if (!op_for_target && !stale) {
+                ui.phase = ls.snapshot.phase;
+                if (ls.snapshot.error_code != qiv::app::RootErrorCode::None) {
+                    ui.error_code = ls.snapshot.error_code;
+                    ui.retryable = ls.snapshot.retryable;
+                }
+            }
+        }
+
+        hud.root_ui = std::move(ui);
+    };
+
+    auto make_graceful_stop_cb = [&](const std::string& target_id)
+        -> qiv::app::RootActivationController::StopSessionCallback {
+        return [this_hwnd = window.hwnd(),
+                &instance_mgr,
+                is_self = (!utility_window_mode && active_instance.has_value() &&
+                           active_instance->id == target_id),
+                target_id](uint32_t timeout_ms, const std::atomic<bool>& cancel) -> bool {
+            if (!instance_mgr.is_instance_running(target_id)) {
+                return true;
+            }
+            if (is_self) {
+                (void)PostMessageW(this_hwnd, WM_CLOSE, 0, 0);
+            } else {
+                (void)instance_mgr.signal_instance_stop(target_id);
+            }
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (cancel.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                if (!instance_mgr.is_instance_running(target_id)) {
+                    return true;
+                }
+                Sleep(100u);
+            }
+            return !instance_mgr.is_instance_running(target_id);
+        };
+    };
+
+    refresh_root_ui(true);
 
     auto apply_live_reload_to_emulator = [&]() {
         hud.dark_theme = qiv::app::load_ui_preferences(instances_root).dark_theme;
@@ -2477,6 +3494,12 @@ int main(int argc, char** argv) {
         adb_supervisor = std::move(res.adb_supervisor);
         direct_adb_temp_dir = std::move(res.direct_adb_temp_dir);
         res.direct_adb_temp_dir.clear();
+        active_root_mode = res.active_root_mode;
+        active_root_generation = res.active_root_generation;
+        active_boot_id = std::move(res.active_boot_id);
+        active_root_tuple_id = std::move(res.active_root_tuple_id);
+        active_root_pending_activation = res.is_pending_root_activation;
+        active_root_committed.store(false, std::memory_order_release);
         main_vm_dev_guard.vm = vm.get();
         main_vm_dev_guard.devices = devices.get();
 
@@ -2645,6 +3668,7 @@ int main(int argc, char** argv) {
             }
             hud.dark_theme = qiv::app::load_ui_preferences(instances_root).dark_theme;
             hud.target_instance_running = is_instance_running_or_restarting(settings_target_id);
+            root_ui_worker.request_refresh(settings_target_id);
             if (!hud.settings_draft.dirty) {
                 if (auto fresh = instance_mgr.load_instance(settings_target_id); fresh.has_value()) {
                     hud.settings_draft.camera_source = qiv::app::sanitize_camera_source(fresh->camera_source);
@@ -2753,10 +3777,12 @@ int main(int argc, char** argv) {
             const bool recently_active = (now_ms - window.last_input_tick_ms()) < 350ULL;
             const bool toast_active = !hud.toast_message.empty() && hud.now_s < hud.toast_expires_at_s;
             const bool gms_busy = gms_installer.is_running();
+            const bool root_busy = root_controller.status().in_progress;
             const bool pending_refresh = pending_instances_refresh_at.has_value();
             const bool map_net_busy =
                 opts.location_picker_mode && map_geo_client && map_geo_client->has_pending_work();
-            const uint32_t wait_ms = (recently_active || toast_active || gms_busy || pending_refresh || map_net_busy)
+            const uint32_t wait_ms = (recently_active || toast_active || gms_busy || root_busy ||
+                                      pending_refresh || map_net_busy)
                                          ? 24u
                                          : (opts.manager_mode ? 5000u : INFINITE);
             HANDLE wake_ev = opts.manager_mode ? mgr_refresh_listener.native_handle()
@@ -2873,6 +3899,189 @@ int main(int argc, char** argv) {
                 if (presenter.presented_frame_count() > 0u) {
                     hud.boot.active = false;
                     hud.boot.progress = 1.0f;
+                    if (!dev_root_probe_started && !benchmark_mode &&
+                        active_root_mode == qiv::app::RootMode::Developer &&
+                        active_instance.has_value() && devices &&
+                        devices->adb_bound_port() != 0u && adb_supervisor) {
+                        const auto* tuple =
+                            qiv::app::find_approved_root_tuple_by_id(active_root_tuple_id);
+                        if (tuple != nullptr) {
+                            dev_root_probe_started = true;
+                            const qiv::app::PrivateAdbSupervisor* adb_ptr = adb_supervisor.get();
+                            const uint16_t adb_port = devices->adb_bound_port();
+                            const std::string inst_uuid = active_instance->instance_uuid;
+                            const uint64_t gen_copy = active_root_generation;
+                            const qiv::app::RootTupleEntry tuple_copy = *tuple;
+                            dev_root_probe_thread = std::thread(
+                                [adb_ptr, adb_port, inst_uuid, boot_id_copy = active_boot_id,
+                                 gen_copy, tuple_copy, pending_init = active_root_pending_activation,
+                                 lock_ptr = &active_lock,
+                                 &root_workspace_store, &active_root_committed,
+                                 &dev_root_probe_cancel, &live_root_probe]() {
+                                    auto sleep_cancellable = [&](uint32_t total_ms) -> bool {
+                                        uint32_t elapsed = 0u;
+                                        while (elapsed < total_ms) {
+                                            if (dev_root_probe_cancel.load(std::memory_order_acquire)) {
+                                                return false;
+                                            }
+                                            const uint32_t step = std::min<uint32_t>(250u, total_ms - elapsed);
+                                            Sleep(step);
+                                            elapsed += step;
+                                        }
+                                        return !dev_root_probe_cancel.load(std::memory_order_acquire);
+                                    };
+                                    auto write_host_live = [&](const qiv::app::RootStatusSnapshot& s) {
+                                        if (const auto w = root_workspace_store.write_live_status_snapshot(
+                                                inst_uuid, s);
+                                            !w.has_value()) {
+                                            std::fprintf(stderr,
+                                                         "[QivRoot] Warning: failed writing live_status.json (%d).\n",
+                                                         static_cast<int>(w.error().code));
+                                        }
+                                    };
+
+                                    const std::string serial =
+                                        "127.0.0.1:" + std::to_string(adb_port);
+                                    const std::wstring wserial =
+                                        L"127.0.0.1:" + std::to_wstring(adb_port);
+                                    const std::array<std::wstring_view, 2> conn_args{
+                                        L"connect", wserial};
+                                    bool pending_active = pending_init;
+                                    uint64_t seq = 0u;
+                                    int pending_attempts = 0;
+
+                                    // Publish Verifying immediately so parent Settings advances to step 5 live.
+                                    {
+                                        qiv::app::RootStatusSnapshot init_snap{};
+                                        init_snap.schema = qiv::app::kRootStatusSchemaVersion;
+                                        init_snap.instance_id = inst_uuid;
+                                        init_snap.generation = gen_copy;
+                                        init_snap.boot_id = boot_id_copy;
+                                        init_snap.sequence = ++seq;
+                                        init_snap.selected_mode = pending_active
+                                                                      ? qiv::app::RootMode::Stock
+                                                                      : qiv::app::RootMode::Developer;
+                                        init_snap.requested_mode = qiv::app::RootMode::Developer;
+                                        init_snap.running_mode = qiv::app::RootRunningMode::Developer;
+                                        init_snap.phase = qiv::app::RootPhase::Verifying;
+                                        init_snap.runtime.state = qiv::app::RootRuntimeState::Unknown;
+                                        init_snap.runtime.source = std::string(qiv::app::kRootRuntimeSource);
+                                        init_snap.runtime.observed_at_ms = 0u;
+                                        init_snap.runtime.expires_at_ms = qiv::app::kMaxRootObservationTtlMs;
+                                        init_snap.manager.state = qiv::app::RootManagerState::Unknown;
+                                        init_snap.manager.source = std::string(qiv::app::kRootManagerSource);
+                                        init_snap.manager.observed_at_ms = 0u;
+                                        init_snap.manager.expires_at_ms = qiv::app::kMaxRootObservationTtlMs;
+                                        init_snap.build_id = tuple_copy.tuple_id;
+                                        write_host_live(init_snap);
+                                    }
+
+                                    while (!dev_root_probe_cancel.load(std::memory_order_acquire)) {
+                                        const auto conn_res = adb_ptr->run_server_command(
+                                            conn_args, 6000u, 16384u, &dev_root_probe_cancel);
+                                        if (dev_root_probe_cancel.load(std::memory_order_acquire)) {
+                                            return;
+                                        }
+                                        bool probe_ok = false;
+                                        if (conn_res.has_value() && !conn_res->timed_out &&
+                                            conn_res->exit_code == 0) {
+                                            auto obs = qiv::app::probe_developer_guest_health(
+                                                *adb_ptr, serial, tuple_copy, &dev_root_probe_cancel);
+                                            if (dev_root_probe_cancel.load(std::memory_order_acquire)) {
+                                                return;
+                                            }
+                                            if (obs.has_value()) {
+                                                probe_ok = true;
+                                                const auto decision = qiv::app::evaluate_probe_transition(
+                                                    pending_active, *obs, tuple_copy.magisk_version);
+                                                if (pending_active && decision.commit_allowed &&
+                                                    lock_ptr != nullptr && lock_ptr->valid()) {
+                                                    const auto com = root_workspace_store.commit_candidate(
+                                                        *lock_ptr, inst_uuid, boot_id_copy, true, true);
+                                                    if (com.has_value()) {
+                                                        pending_active = false;
+                                                        active_root_committed.store(
+                                                            true, std::memory_order_release);
+                                                    } else {
+                                                        std::fprintf(stderr,
+                                                                     "[QivRoot] Warning: commit_candidate failed (%d).\n",
+                                                                     static_cast<int>(com.error().code));
+                                                    }
+                                                }
+                                                const qiv::app::RootPhase eff_phase =
+                                                    (pending_active && decision.commit_allowed)
+                                                        ? qiv::app::RootPhase::Verifying
+                                                        : decision.next_phase;
+                                                {
+                                                    std::lock_guard<std::mutex> lock(live_root_probe.mu);
+                                                    live_root_probe.has_observation = true;
+                                                    live_root_probe.obs = *obs;
+                                                    live_root_probe.observed_at = Clock::now();
+                                                    live_root_probe.phase = eff_phase;
+                                                    live_root_probe.error_code = decision.error_code;
+                                                    live_root_probe.retryable = decision.retryable;
+                                                }
+                                                qiv::app::RootStatusSnapshot snap{};
+                                                snap.schema = qiv::app::kRootStatusSchemaVersion;
+                                                snap.instance_id = inst_uuid;
+                                                snap.generation = gen_copy;
+                                                snap.boot_id = boot_id_copy;
+                                                snap.sequence = ++seq;
+                                                snap.selected_mode = pending_active
+                                                                         ? qiv::app::RootMode::Stock
+                                                                         : qiv::app::RootMode::Developer;
+                                                snap.requested_mode =
+                                                    (eff_phase == qiv::app::RootPhase::Verifying)
+                                                        ? std::optional<qiv::app::RootMode>(qiv::app::RootMode::Developer)
+                                                        : std::nullopt;
+                                                snap.running_mode = qiv::app::RootRunningMode::Developer;
+                                                snap.phase = eff_phase;
+                                                snap.runtime.state = obs->runtime_state;
+                                                snap.runtime.source = std::string(qiv::app::kRootRuntimeSource);
+                                                snap.runtime.observed_at_ms = obs->guest_observed_ms;
+                                                snap.runtime.expires_at_ms =
+                                                    obs->guest_observed_ms + qiv::app::kMaxRootObservationTtlMs;
+                                                snap.manager.state = obs->manager_state;
+                                                snap.manager.source = std::string(qiv::app::kRootManagerSource);
+                                                snap.manager.observed_at_ms = obs->guest_observed_ms;
+                                                snap.manager.expires_at_ms =
+                                                    obs->guest_observed_ms + qiv::app::kMaxRootObservationTtlMs;
+                                                snap.build_id = tuple_copy.tuple_id;
+                                                snap.magisk_version =
+                                                    (obs->magisk_version.has_value() &&
+                                                     !obs->magisk_version->empty())
+                                                        ? obs->magisk_version
+                                                        : std::nullopt;
+                                                snap.error_code = decision.error_code;
+                                                snap.retryable = decision.retryable;
+                                                write_host_live(snap);
+                                                if (const auto pub = qiv::app::publish_readonly_status_snapshot(
+                                                        *adb_ptr, serial, snap);
+                                                    !pub.has_value()) {
+                                                    std::fprintf(stderr,
+                                                                 "[QivRoot] Warning: failed publishing status snapshot (%d).\n",
+                                                                 static_cast<int>(pub.error().code));
+                                                }
+                                            }
+                                        }
+                                        if (pending_active) {
+                                            ++pending_attempts;
+                                            if (pending_attempts >= 30) {
+                                                // Allow ~60s for early Android boot before stopping pending retries.
+                                                return;
+                                            }
+                                            if (!sleep_cancellable(2000u)) {
+                                                return;
+                                            }
+                                        } else {
+                                            if (!sleep_cancellable(probe_ok ? 15000u : 10000u)) {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                    }
                 } else if (boot_adopted) {
                     const double boot_s =
                         std::chrono::duration<double>(now - boot_android_start).count();
@@ -2929,6 +4138,18 @@ int main(int argc, char** argv) {
                 PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
             } else if (reason == qiv::vmm::VmExitReason::FatalError) {
                 vm_exit_handled = true;
+                if (active_instance.has_value() &&
+                    active_root_mode == qiv::app::RootMode::Developer &&
+                    !active_boot_id.empty()) {
+                    qiv::app::RootWorkspaceStore root_store(instance_mgr.developer_root());
+                    if (const auto ex = root_store.record_writer_exit(
+                            active_instance->instance_uuid, active_boot_id);
+                        !ex.has_value()) {
+                        std::fprintf(stderr,
+                                     "[QivRoot] Warning: failed recording writer exit (%d).\n",
+                                     static_cast<int>(ex.error().code));
+                    }
+                }
                 std::fprintf(stderr, "[QivVMM] Guest exited with fatal VM error; closing window.\n");
                 PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
             }
@@ -2981,6 +4202,71 @@ int main(int argc, char** argv) {
                 hud.instances = build_instance_cards(
                     instance_mgr, active_instance ? active_instance->id : "");
                 set_toast("Google Play Store overlay ready — restart device to activate.", 6.0);
+            }
+        }
+
+        // Non-blocking poll of RootActivationController + cached workspace status (zero render-loop hashing/ADB).
+        {
+            const auto rctrl = root_controller.status();
+            const bool finished_now = root_ui_cache.was_in_progress && !rctrl.in_progress;
+            root_ui_cache.was_in_progress = rctrl.in_progress;
+            if (finished_now) {
+                root_ui_cache.last_error_code = rctrl.error_code;
+                root_ui_cache.last_retryable = rctrl.retryable;
+                root_ui_cache.last_status_detail = rctrl.detail;
+                refresh_root_ui(true);
+                const std::string target_id =
+                    !root_ui_cache.active_op_instance_id.empty()
+                        ? root_ui_cache.active_op_instance_id
+                        : resolve_root_target_id();
+                root_ui_cache.active_op_instance_id.clear();
+                if (!target_id.empty()) {
+                    (void)qiv::app::pulse_ipc_event(
+                        qiv::app::ipc_manager_refresh_event_name(instances_root));
+                    (void)qiv::app::pulse_ipc_event(
+                        qiv::app::ipc_settings_reload_event_name(instances_root, target_id));
+                }
+                const RootPostAction post_act = root_ui_cache.pending_post_action;
+                root_ui_cache.pending_post_action = RootPostAction::None;
+                if ((post_act == RootPostAction::BootStockIfClean ||
+                     post_act == RootPostAction::BootStockForceOffline) &&
+                    rctrl.error_code == qiv::app::RootErrorCode::None &&
+                    !target_id.empty()) {
+                    const auto disk_snap = root_ui_worker.snapshot();
+                    const bool corrupt =
+                        disk_snap.instance_id == target_id &&
+                        disk_snap.inspection.has_value() &&
+                        (disk_snap.inspection->journal_corrupt ||
+                         disk_snap.inspection->pointer_ambiguous);
+                    const bool force_offline =
+                        (post_act == RootPostAction::BootStockForceOffline) || corrupt;
+                    if (opts.settings_mode) {
+                        (void)spawn_qivplayer_instance_process(
+                            effective_android_dir,
+                            instances_root,
+                            effective_kernel_path,
+                            target_id,
+                            opts.gms_overlay_path,
+                            0u,
+                            false,
+                            opts.keymap_path,
+                            0u,
+                            force_offline);
+                        set_toast(
+                            corrupt
+                                ? "Booting Stock offline (corrupt developer metadata preserved)..."
+                                : "Booting Stock mode...",
+                            5.0);
+                    } else if (active_instance.has_value() && active_instance->id == target_id) {
+                        restart_on_exit = true;
+                        restart_force_stock_offline = force_offline;
+                        PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+                    }
+                } else if (!rctrl.detail.empty()) {
+                    set_toast(rctrl.detail, 5.0);
+                }
+            } else {
+                refresh_root_ui(false);
             }
         }
 
@@ -4402,6 +5688,319 @@ int main(int argc, char** argv) {
                     app_tab_bridge.request_close_tab(act.target_task_id, act.target_package_name);
                     break;
                 }
+                case qiv::shell::HudUiActionKind::RequestEnableRoot: {
+                    const std::string target_id =
+                        act.target_instance_id.empty() ? resolve_root_target_id() : act.target_instance_id;
+                    const auto disk_snap = root_ui_worker.snapshot();
+                    if (!hud.root_ui.supported_launch || !hud.root_ui.tuple_supported || target_id.empty()) {
+                        set_toast("Developer root activation is unavailable for this launch or image set.");
+                        break;
+                    }
+                    const auto* tuple = qiv::app::find_approved_root_tuple_by_id(disk_snap.tuple_id);
+                    if (tuple == nullptr) {
+                        set_toast("No approved developer root tuple matched.");
+                        break;
+                    }
+                    if (root_controller.status().in_progress) {
+                        set_toast("Another root operation is already running.");
+                        break;
+                    }
+                    const auto target_cfg = instance_mgr.load_instance(target_id);
+                    if (!target_cfg.has_value()) {
+                        set_toast("Target instance could not be loaded.");
+                        break;
+                    }
+                    if (!qiv::app::is_adb_ready_for_root_activation(
+                            target_cfg->adb_enabled, target_cfg->adb_port)) {
+                        set_toast(std::string(qiv::app::kEnableLocalAdbForRootGuidance), 5.0);
+                        break;
+                    }
+                    const std::string expected_uuid =
+                        (disk_snap.instance_id == target_id) ? disk_snap.instance_uuid : std::string{};
+                    qiv::app::RootActivationController::EnableRequest req{};
+                    req.store = &root_workspace_store;
+                    req.mgr = &instance_mgr;
+                    req.instance_id = target_id;
+                    req.stock_stage_dir = effective_android_dir;
+                    req.dev_stage_dir = qiv::app::resolve_developer_stage_dir(effective_android_dir);
+                    req.kernel_path = effective_kernel_path;
+                    req.cache_dir = root_cache_dir;
+                    req.tuple = *tuple;
+                    req.stop_timeout_ms = 15000u;
+                    req.child_commits_candidate = true;
+                    req.stop_session = make_graceful_stop_cb(target_id);
+                    req.derive_ramdisk = derive_dev_ramdisk_via_tool_or_staged;
+                    req.launch_pending =
+                        [&instance_mgr,
+                         &root_workspace_store,
+                         effective_android_dir,
+                         instances_root,
+                         effective_kernel_path,
+                         gms_override = opts.gms_overlay_path,
+                         keymap_override = opts.keymap_path,
+                         target_id,
+                         expected_uuid](
+                            const std::string& boot_id,
+                            const qiv::app::RootTupleEntry& t,
+                            const std::atomic<bool>& cancel,
+                            const std::function<void()>& on_checking_runtime)
+                            -> std::expected<qiv::app::RootProbeObservation, std::string> {
+                        HANDLE child_proc = nullptr;
+                        if (!spawn_qivplayer_instance_process(
+                                effective_android_dir,
+                                instances_root,
+                                effective_kernel_path,
+                                target_id,
+                                gms_override,
+                                0u,
+                                false,
+                                keymap_override,
+                                0u,
+                                /*force_stock_offline=*/false,
+                                boot_id,
+                                &child_proc)) {
+                            return std::unexpected("failed spawning managed activation child");
+                        }
+                        struct ProcGuard {
+                            HANDLE h = nullptr;
+                            ~ProcGuard() noexcept {
+                                if (h != nullptr) {
+                                    (void)CloseHandle(h);
+                                }
+                            }
+                        } proc_guard{child_proc};
+
+                        std::string inst_uuid = expected_uuid;
+                        if (inst_uuid.empty()) {
+                            if (auto cfg = instance_mgr.load_instance(target_id); cfg.has_value()) {
+                                inst_uuid = cfg->instance_uuid;
+                            }
+                        }
+                        bool notified_checking = false;
+                        const auto deadline =
+                            std::chrono::steady_clock::now() + std::chrono::seconds(120);
+                        while (std::chrono::steady_clock::now() < deadline) {
+                            if (cancel.load(std::memory_order_acquire)) {
+                                // Graceful stop only; never TerminateProcess a VM session.
+                                (void)instance_mgr.signal_instance_stop(target_id);
+                                if (proc_guard.h != nullptr) {
+                                    (void)WaitForSingleObject(proc_guard.h, 15000u);
+                                }
+                                return std::unexpected("cancelled");
+                            }
+                            if (!inst_uuid.empty()) {
+                                if (auto ls = root_workspace_store.read_live_status_snapshot(inst_uuid);
+                                    ls.has_value() && ls->has_value()) {
+                                    if (!notified_checking &&
+                                        (*ls)->snapshot.boot_id == boot_id &&
+                                        ((*ls)->snapshot.phase == qiv::app::RootPhase::Verifying ||
+                                         (*ls)->snapshot.phase == qiv::app::RootPhase::Active)) {
+                                        notified_checking = true;
+                                        if (on_checking_runtime) {
+                                            on_checking_runtime();
+                                        }
+                                    }
+                                }
+                                if (auto insp = root_workspace_store.inspect(inst_uuid);
+                                    insp.has_value() && !insp->pending_generation.has_value() &&
+                                    insp->selected_mode == qiv::app::RootMode::Developer &&
+                                    insp->committed_generation.has_value()) {
+                                    qiv::app::RootProbeObservation ok_obs{};
+                                    ok_obs.runtime_state = qiv::app::RootRuntimeState::Responding;
+                                    ok_obs.manager_state = qiv::app::RootManagerState::Verified;
+                                    ok_obs.magisk_version = t.magisk_version;
+                                    return ok_obs;
+                                }
+                            }
+                            if (proc_guard.h != nullptr &&
+                                WaitForSingleObject(proc_guard.h, 0u) == WAIT_OBJECT_0) {
+                                return std::unexpected("activation child exited before committing");
+                            }
+                            Sleep(200u);
+                        }
+                        // Graceful stop only on activation timeout; never TerminateProcess a VM session.
+                        (void)instance_mgr.signal_instance_stop(target_id);
+                        if (proc_guard.h != nullptr) {
+                            (void)WaitForSingleObject(proc_guard.h, 15000u);
+                        }
+                        return std::unexpected("timed out waiting for developer activation");
+                    };
+                    if (root_controller.start_enable(std::move(req))) {
+                        root_ui_cache.active_op_instance_id = target_id;
+                        root_ui_cache.last_error_code = qiv::app::RootErrorCode::None;
+                        root_ui_cache.last_retryable = false;
+                        root_ui_cache.last_status_detail.clear();
+                        root_ui_cache.pending_post_action = RootPostAction::None;
+                        refresh_root_ui(false);
+                        set_toast("Preparing isolated developer workspace...", 3.5);
+                    } else {
+                        set_toast("Another root operation is already running.");
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::CancelRootOperation: {
+                    root_controller.request_cancel();
+                    set_toast("Cancelling root operation...", 3.0);
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::ReturnToStockAndRestart: {
+                    const std::string target_id =
+                        act.target_instance_id.empty() ? resolve_root_target_id() : act.target_instance_id;
+                    if (target_id.empty()) {
+                        set_toast("No target instance selected.");
+                        break;
+                    }
+                    if (root_controller.status().in_progress) {
+                        set_toast("Another root operation is already running.");
+                        break;
+                    }
+                    qiv::app::RootActivationController::ReturnToStockRequest req{};
+                    req.store = &root_workspace_store;
+                    req.mgr = &instance_mgr;
+                    req.instance_id = target_id;
+                    req.stock_ramdisk_path = effective_android_dir / "android-ramdisk.cpio.gz";
+                    req.stop_timeout_ms = 15000u;
+                    req.stop_session = make_graceful_stop_cb(target_id);
+                    if (root_controller.start_return_to_stock(std::move(req))) {
+                        root_ui_cache.active_op_instance_id = target_id;
+                        root_ui_cache.last_error_code = qiv::app::RootErrorCode::None;
+                        root_ui_cache.last_retryable = false;
+                        root_ui_cache.last_status_detail.clear();
+                        root_ui_cache.pending_post_action = RootPostAction::BootStockIfClean;
+                        refresh_root_ui(false);
+                        set_toast("Returning instance to Stock mode...", 3.5);
+                    } else {
+                        set_toast("Another root operation is already running.");
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::BootStockNowOffline: {
+                    const std::string target_id =
+                        act.target_instance_id.empty() ? resolve_root_target_id() : act.target_instance_id;
+                    if (target_id.empty()) {
+                        set_toast("No target instance selected.");
+                        break;
+                    }
+                    if (root_controller.status().in_progress) {
+                        set_toast("Another root operation is already running.");
+                        break;
+                    }
+                    qiv::app::RootActivationController::ReturnToStockRequest req{};
+                    req.store = &root_workspace_store;
+                    req.mgr = &instance_mgr;
+                    req.instance_id = target_id;
+                    req.stock_ramdisk_path = effective_android_dir / "android-ramdisk.cpio.gz";
+                    req.stop_timeout_ms = 15000u;
+                    req.stop_session = make_graceful_stop_cb(target_id);
+                    if (root_controller.start_return_to_stock(std::move(req))) {
+                        root_ui_cache.active_op_instance_id = target_id;
+                        root_ui_cache.last_error_code = qiv::app::RootErrorCode::None;
+                        root_ui_cache.last_retryable = false;
+                        root_ui_cache.last_status_detail.clear();
+                        root_ui_cache.pending_post_action = RootPostAction::BootStockForceOffline;
+                        refresh_root_ui(false);
+                        set_toast("Running offline Stock recovery...", 3.5);
+                    } else {
+                        set_toast("Another root operation is already running.");
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::RemoveDeveloperWorkspace: {
+                    const std::string target_id =
+                        act.target_instance_id.empty() ? resolve_root_target_id() : act.target_instance_id;
+                    if (target_id.empty()) {
+                        set_toast("No target instance selected.");
+                        break;
+                    }
+                    if (root_controller.status().in_progress) {
+                        set_toast("Another root operation is already running.");
+                        break;
+                    }
+                    const auto disk_snap = root_ui_worker.snapshot();
+                    if (disk_snap.instance_id == target_id && disk_snap.running_or_restarting) {
+                        set_toast("Stop this instance before removing its developer workspace.");
+                        break;
+                    }
+                    qiv::app::RootActivationController::RemoveWorkspaceRequest req{};
+                    req.store = &root_workspace_store;
+                    req.mgr = &instance_mgr;
+                    req.instance_id = target_id;
+                    req.stop_timeout_ms = 0u;
+                    if (root_controller.start_remove_workspace(std::move(req))) {
+                        root_ui_cache.active_op_instance_id = target_id;
+                        root_ui_cache.last_error_code = qiv::app::RootErrorCode::None;
+                        root_ui_cache.last_retryable = false;
+                        root_ui_cache.last_status_detail.clear();
+                        root_ui_cache.pending_post_action = RootPostAction::None;
+                        refresh_root_ui(false);
+                        set_toast("Removing developer workspace...", 3.5);
+                    } else {
+                        set_toast("Another root operation is already running.");
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::ExportRootDiagnostic: {
+                    const auto disk_snap = root_ui_worker.snapshot();
+                    qiv::app::RootStatusSnapshot snap{};
+                    snap.schema = qiv::app::kRootStatusSchemaVersion;
+                    snap.instance_id = hud.root_ui.instance_uuid;
+                    snap.generation =
+                        (disk_snap.inspection.has_value() &&
+                         disk_snap.inspection->committed_generation.has_value())
+                            ? *disk_snap.inspection->committed_generation
+                            : active_root_generation;
+                    snap.boot_id = active_boot_id;
+                    snap.sequence = 1u;
+                    snap.requested_mode = hud.root_ui.requested_mode;
+                    snap.selected_mode = hud.root_ui.selected_mode;
+                    snap.running_mode = hud.root_ui.running_mode;
+                    snap.phase = hud.root_ui.phase;
+                    snap.runtime.state = hud.root_ui.runtime_stale
+                                             ? qiv::app::RootRuntimeState::Unknown
+                                             : hud.root_ui.runtime_state;
+                    snap.manager.state = hud.root_ui.manager_stale
+                                             ? qiv::app::RootManagerState::Unknown
+                                             : hud.root_ui.manager_state;
+                    snap.build_id = hud.root_ui.build_id;
+                    if (!hud.root_ui.magisk_version.empty()) {
+                        snap.magisk_version = hud.root_ui.magisk_version;
+                    }
+                    if (!hud.root_ui.qivroot_version.empty()) {
+                        snap.qiv_root_version = hud.root_ui.qivroot_version;
+                    }
+                    snap.error_code = hud.root_ui.error_code;
+                    snap.retryable = hud.root_ui.retryable;
+
+                    const std::string diag =
+                        qiv::app::format_sanitized_root_diagnostic(snap, disk_snap.tuple_id);
+                    const bool copied = copy_utf8_to_clipboard(window.hwnd(), diag);
+                    bool saved = false;
+                    if (const auto out_path = qiv::shell::save_root_diagnostic_dialog(window.hwnd());
+                        out_path.has_value()) {
+                        std::ofstream ofs(*out_path, std::ios::binary | std::ios::trunc);
+                        if (ofs.is_open()) {
+                            ofs.write(diag.data(), static_cast<std::streamsize>(diag.size()));
+                            ofs.put('\n');
+                            saved = ofs.good();
+                        }
+                    }
+                    if (copied && saved) {
+                        root_ui_cache.last_status_detail =
+                            "Sanitized diagnostic report copied and saved.";
+                    } else if (copied) {
+                        root_ui_cache.last_status_detail =
+                            "Sanitized diagnostic report copied to clipboard.";
+                    } else if (saved) {
+                        root_ui_cache.last_status_detail =
+                            "Sanitized diagnostic report saved.";
+                    } else {
+                        root_ui_cache.last_status_detail =
+                            "Diagnostic export cancelled or clipboard unavailable.";
+                    }
+                    refresh_root_ui(false);
+                    set_toast(root_ui_cache.last_status_detail, 4.0);
+                    break;
+                }
                 case qiv::shell::HudUiActionKind::None:
                     break;
             }
@@ -4526,6 +6125,29 @@ int main(int argc, char** argv) {
     capture_active_thumbnail();
 
     // Strict reverse-order teardown BEFORE D3D11SwapChain destruction.
+    dev_root_probe_cancel.store(true, std::memory_order_release);
+    if (dev_root_probe_thread.joinable()) {
+        dev_root_probe_thread.join();
+    }
+    if (active_instance.has_value() &&
+        active_root_mode == qiv::app::RootMode::Developer &&
+        !active_boot_id.empty()) {
+        const bool uncommitted_pending =
+            active_root_pending_activation &&
+            !active_root_committed.load(std::memory_order_acquire);
+        if (uncommitted_pending) {
+            if (const auto ex = root_workspace_store.record_writer_exit(
+                    active_instance->instance_uuid, active_boot_id);
+                !ex.has_value()) {
+                std::fprintf(stderr,
+                             "[QivRoot] Warning: failed recording writer exit (%d).\n",
+                             static_cast<int>(ex.error().code));
+            }
+        }
+        root_workspace_store.clear_live_status_snapshot(active_instance->instance_uuid);
+    } else if (active_instance.has_value()) {
+        root_workspace_store.clear_live_status_snapshot(active_instance->instance_uuid);
+    }
     boot_worker.cancel();
     boot_worker.join();
     if (auto leftover = boot_worker.take_result(); leftover.has_value()) {
@@ -4616,6 +6238,12 @@ int main(int argc, char** argv) {
     active_lock.release();
     child_restart_handoff.release();
 
+    // Join root workers strictly after VM shutdown and InstanceLock release so self-stop
+    // actions in an Emulator window never deadlock waiting for their own lock.
+    root_controller.request_cancel();
+    root_controller.join();
+    root_ui_worker.stop();
+
     if (restart_on_exit && !managed_exit_id.empty()) {
         if (spawn_qivplayer_instance_process(
                 effective_android_dir,
@@ -4626,7 +6254,8 @@ int main(int argc, char** argv) {
                 static_cast<uint32_t>(GetCurrentProcessId()),
                 opts.uncapped,
                 opts.keymap_path,
-                next_reboot_count)) {
+                next_reboot_count,
+                restart_force_stock_offline)) {
             // Briefly await the child process opening its own handoff handle before exiting.
             parent_restart_handoff.wait(500u);
         }
