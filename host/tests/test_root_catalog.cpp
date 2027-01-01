@@ -570,6 +570,92 @@ TEST_CASE("verify_apk_v2_and_sha256 parses APK Signing Block v2 and rejects tamp
         tmp.junctions.push_back(link_path);
         CHECK_FALSE(verify_apk_v2_and_sha256(link_path).has_value());
     }
+
+    // 13. Comment-hidden EOCD polyglots fail closed; benign ZIP comment still succeeds.
+    {
+        // (a) Benign trailing ZIP comment is allowed.
+        auto benign_comment = valid_apk;
+        const std::string_view ok_comment = "qiv-ok";
+        const uint16_t ok_len = static_cast<uint16_t>(ok_comment.size());
+        benign_comment[benign_comment.size() - 2u] = static_cast<uint8_t>(ok_len & 0xFFu);
+        benign_comment[benign_comment.size() - 1u] = static_cast<uint8_t>((ok_len >> 8) & 0xFFu);
+        append_str(benign_comment, ok_comment);
+        CHECK(extract_apk_v2_signer_certs(benign_comment).has_value());
+
+        // (b) Polyglot with two tail-matching EOCDs (inner valid EOCD with comment_len=0 hidden in outer comment).
+        auto polyglot_dual = valid_apk;
+        std::vector<uint8_t> inner_eocd;
+        append_u32_le(inner_eocd, 0x06054b50u);
+        append_u16_le(inner_eocd, 0u);
+        append_u16_le(inner_eocd, 0u);
+        append_u16_le(inner_eocd, 0u);
+        append_u16_le(inner_eocd, 0u);
+        append_u32_le(inner_eocd, 0u);
+        append_u32_le(inner_eocd, 0u);
+        append_u16_le(inner_eocd, 0u);
+        const uint16_t dual_comment_len = static_cast<uint16_t>(inner_eocd.size());
+        polyglot_dual[polyglot_dual.size() - 2u] = static_cast<uint8_t>(dual_comment_len & 0xFFu);
+        polyglot_dual[polyglot_dual.size() - 1u] = static_cast<uint8_t>((dual_comment_len >> 8) & 0xFFu);
+        append_bytes(polyglot_dual, inner_eocd);
+        const auto polyglot_dual_path = tmp.path / "polyglot_dual_eocd.apk";
+        write_bytes_file(polyglot_dual_path, polyglot_dual);
+        CHECK_FALSE(extract_apk_v2_signer_certs(polyglot_dual).has_value());
+        CHECK_FALSE(verify_apk_v2_and_sha256(polyglot_dual_path).has_value());
+
+        // (c) Polyglot smuggling raw EOCD signature inside comment with mismatched inner length.
+        auto polyglot_sig = valid_apk;
+        std::vector<uint8_t> smuggled = {0x50u, 0x4Bu, 0x05u, 0x06u, 0x00u, 0x00u};
+        const uint16_t sig_comment_len = static_cast<uint16_t>(smuggled.size());
+        polyglot_sig[polyglot_sig.size() - 2u] = static_cast<uint8_t>(sig_comment_len & 0xFFu);
+        polyglot_sig[polyglot_sig.size() - 1u] = static_cast<uint8_t>((sig_comment_len >> 8) & 0xFFu);
+        append_bytes(polyglot_sig, smuggled);
+        const auto polyglot_sig_path = tmp.path / "polyglot_sig_comment.apk";
+        write_bytes_file(polyglot_sig_path, polyglot_sig);
+        CHECK_FALSE(extract_apk_v2_signer_certs(polyglot_sig).has_value());
+        CHECK_FALSE(verify_apk_v2_and_sha256(polyglot_sig_path).has_value());
+    }
+}
+
+TEST_CASE("ScopedTempFile closes exclusive handle before deleting temp file on scope exit", "[root_catalog][phase7b8]") {
+    using namespace qiv::app;
+
+    TempDir tmp("qiv_root_tmpfile_test");
+    const auto tmp_path = tmp.path / "download.tmp";
+
+    // Scope exit while handle is still exclusively open must close handle first, then delete file.
+    {
+        auto tf = detail::ScopedTempFile::create_exclusive(tmp_path);
+        REQUIRE(tf.has_value());
+        REQUIRE(tf->is_open());
+        CHECK(std::filesystem::exists(tmp_path));
+
+        // Prove handle is exclusive (dwShareMode = 0) and CREATE_NEW rejects collisions.
+        const auto second = detail::ScopedTempFile::create_exclusive(tmp_path);
+        CHECK_FALSE(second.has_value());
+
+        const std::array<uint8_t, 4> payload = {'T', 'E', 'S', 'T'};
+        DWORD written = 0u;
+        REQUIRE(WriteFile(
+                    static_cast<HANDLE>(tf->native_handle()),
+                    payload.data(),
+                    static_cast<DWORD>(payload.size()),
+                    &written,
+                    nullptr) != FALSE);
+        REQUIRE(written == payload.size());
+        // Intentionally do NOT call close_handle() or keep() before leaving scope.
+    }
+    CHECK_FALSE(std::filesystem::exists(tmp_path));
+    CHECK(std::filesystem::is_empty(tmp.path));
+
+    // Committed path: close_handle() + keep() leaves the file intact.
+    {
+        auto tf = detail::ScopedTempFile::create_exclusive(tmp_path);
+        REQUIRE(tf.has_value());
+        tf->close_handle();
+        CHECK_FALSE(tf->is_open());
+        tf->keep();
+    }
+    CHECK(std::filesystem::exists(tmp_path));
 }
 
 TEST_CASE("download_verified_magisk_apk fails closed before network on invalid URL, empty hash, cancellation, or reparse cache_dir", "[root_catalog][phase7b8]") {

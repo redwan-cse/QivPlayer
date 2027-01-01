@@ -81,4 +81,35 @@ inline constexpr uint64_t kMagiskV311ResearchBytes = 10679283ULL;
     const std::atomic<bool>& cancel_flag,
     std::function<void(uint64_t done, uint64_t total)> progress_cb = {});
 
+namespace detail {
+
+// Owns an exclusive temp-file handle (dwShareMode = 0) and guarantees CloseHandle
+// completes before DeleteFileW on every scope exit unless keep() is called.
+class ScopedTempFile {
+public:
+    ScopedTempFile() = default;
+    ~ScopedTempFile() noexcept;
+
+    ScopedTempFile(const ScopedTempFile&) = delete;
+    ScopedTempFile& operator=(const ScopedTempFile&) = delete;
+    ScopedTempFile(ScopedTempFile&& other) noexcept;
+    ScopedTempFile& operator=(ScopedTempFile&& other) noexcept;
+
+    [[nodiscard]] static std::expected<ScopedTempFile, std::string> create_exclusive(
+        const std::filesystem::path& path);
+
+    [[nodiscard]] bool is_open() const noexcept { return handle_ != nullptr; }
+    [[nodiscard]] void* native_handle() const noexcept { return handle_; }
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+    void close_handle() noexcept;
+    void keep() noexcept { keep_ = true; }
+
+private:
+    std::filesystem::path path_;
+    void* handle_ = nullptr;
+    bool keep_ = false;
+};
+
+} // namespace detail
+
 } // namespace qiv::app

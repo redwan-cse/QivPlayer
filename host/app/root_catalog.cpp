@@ -93,22 +93,6 @@ struct UniqueHandle {
     }
 };
 
-struct TempFileGuard {
-    std::filesystem::path path;
-    bool keep = false;
-
-    explicit TempFileGuard(std::filesystem::path p) noexcept : path(std::move(p)) {}
-
-    ~TempFileGuard() {
-        if (!keep && !path.empty()) {
-            (void)DeleteFileW(path.c_str());
-        }
-    }
-
-    TempFileGuard(const TempFileGuard&) = delete;
-    TempFileGuard& operator=(const TempFileGuard&) = delete;
-};
-
 struct WinHttpGuard {
     HINTERNET h = nullptr;
 
@@ -624,6 +608,72 @@ struct BCryptHashGuard {
 
 } // namespace
 
+namespace detail {
+
+ScopedTempFile::~ScopedTempFile() noexcept {
+    close_handle();
+    if (!keep_ && !path_.empty()) {
+        (void)DeleteFileW(path_.c_str());
+    }
+}
+
+ScopedTempFile::ScopedTempFile(ScopedTempFile&& other) noexcept
+    : path_(std::move(other.path_)),
+      handle_(other.handle_),
+      keep_(other.keep_) {
+    other.path_.clear();
+    other.handle_ = nullptr;
+    other.keep_ = true;
+}
+
+ScopedTempFile& ScopedTempFile::operator=(ScopedTempFile&& other) noexcept {
+    if (this != &other) {
+        close_handle();
+        if (!keep_ && !path_.empty()) {
+            (void)DeleteFileW(path_.c_str());
+        }
+        path_ = std::move(other.path_);
+        handle_ = other.handle_;
+        keep_ = other.keep_;
+        other.path_.clear();
+        other.handle_ = nullptr;
+        other.keep_ = true;
+    }
+    return *this;
+}
+
+std::expected<ScopedTempFile, std::string> ScopedTempFile::create_exclusive(
+    const std::filesystem::path& path) {
+    if (path.empty()) {
+        return std::unexpected("Temporary download file path is empty");
+    }
+    HANDLE raw = CreateFileW(
+        path.c_str(),
+        GENERIC_WRITE,
+        0u,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
+        nullptr);
+    if (raw == nullptr || raw == INVALID_HANDLE_VALUE) {
+        return std::unexpected("Failed creating temporary Magisk download file");
+    }
+    ScopedTempFile out;
+    out.path_ = path;
+    out.handle_ = raw;
+    out.keep_ = false;
+    return out;
+}
+
+void ScopedTempFile::close_handle() noexcept {
+    if (handle_ != nullptr) {
+        (void)CloseHandle(static_cast<HANDLE>(handle_));
+        handle_ = nullptr;
+    }
+}
+
+} // namespace detail
+
 std::span<const RootTupleEntry> builtin_approved_root_catalog() noexcept {
     // Intentionally empty until a full host/guest/kernel/adapter/APK tuple passes
     // live qualification and explicit owner approval.
@@ -723,9 +773,12 @@ std::expected<ApkZipInspection, std::string> inspect_apk_zip_entries(
             uint16_t comment_len = 0u;
             if (read_u16_le(apk_bytes, off + 20ULL, comment_len) &&
                 (total_size - kZipEocdMinBytes - off) == static_cast<uint64_t>(comment_len)) {
+                if (found_eocd) {
+                    return std::unexpected(
+                        "Ambiguous ZIP archive: multiple EOCD records match file tail");
+                }
                 eocd_offset = off;
                 found_eocd = true;
-                break;
             }
         }
         if (off == search_floor) {
@@ -736,6 +789,19 @@ std::expected<ApkZipInspection, std::string> inspect_apk_zip_entries(
 
     if (!found_eocd) {
         return std::unexpected("ZIP End of Central Directory record not found");
+    }
+
+    // Reject any inner EOCD signature smuggled inside the trailing ZIP comment.
+    const uint64_t comment_start = eocd_offset + kZipEocdMinBytes;
+    if (total_size - comment_start >= 4ULL) {
+        const uint64_t scan_end = total_size - 4ULL;
+        for (uint64_t cpos = comment_start; cpos <= scan_end; ++cpos) {
+            uint32_t inner_sig = 0u;
+            if (read_u32_le(apk_bytes, cpos, inner_sig) && inner_sig == kZipLocalEocdSig) {
+                return std::unexpected(
+                    "Ambiguous ZIP archive: EOCD signature found inside ZIP comment");
+            }
+        }
     }
 
     // Reject ZIP64 EOCD locator immediately preceding classic EOCD.
@@ -1120,18 +1186,10 @@ std::expected<std::filesystem::path, std::string> download_verified_magisk_apk(
     const std::filesystem::path tmp_path =
         cache_dir / (entry.magisk_apk_sha256 + "." + *nonce + ".tmp");
 
-    UniqueHandle tmp_file(CreateFileW(
-        tmp_path.c_str(),
-        GENERIC_WRITE,
-        0u,
-        nullptr,
-        CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
-        nullptr));
-    if (!tmp_file.valid()) {
-        return std::unexpected("Failed creating temporary Magisk download file");
+    auto tmp_file = detail::ScopedTempFile::create_exclusive(tmp_path);
+    if (!tmp_file.has_value()) {
+        return std::unexpected(tmp_file.error());
     }
-    TempFileGuard tmp_guard{tmp_path};
 
     WinHttpGuard session(WinHttpOpen(
         L"QivPlayer-RootCatalog/1.0",
@@ -1305,7 +1363,7 @@ std::expected<std::filesystem::path, std::string> download_verified_magisk_apk(
                 return std::unexpected("Magisk download exceeded expected APK byte size");
             }
             if (auto wr = write_all_bytes(
-                    tmp_file.value,
+                    static_cast<HANDLE>(tmp_file->native_handle()),
                     std::span<const uint8_t>(chunk_buf.data(), static_cast<size_t>(got)));
                 !wr.has_value()) {
                 return std::unexpected(wr.error());
@@ -1332,10 +1390,10 @@ std::expected<std::filesystem::path, std::string> download_verified_magisk_apk(
         return std::unexpected("Downloaded Magisk APK size mismatch");
     }
 
-    if (FlushFileBuffers(tmp_file.value) == FALSE) {
+    if (FlushFileBuffers(static_cast<HANDLE>(tmp_file->native_handle())) == FALSE) {
         return std::unexpected("Failed flushing temporary Magisk download file");
     }
-    tmp_file.reset();
+    tmp_file->close_handle();
 
     if (auto verified = verify_magisk_apk_against_tuple(tmp_path, entry, true);
         !verified.has_value()) {
@@ -1362,7 +1420,7 @@ std::expected<std::filesystem::path, std::string> download_verified_magisk_apk(
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE) {
         return std::unexpected("Failed atomically moving verified Magisk APK into cache directory");
     }
-    tmp_guard.keep = true;
+    tmp_file->keep();
     return final_path;
 }
 
