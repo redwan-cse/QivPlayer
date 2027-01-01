@@ -225,7 +225,11 @@ struct StorageSizeInfo {
 class InstanceLock {
 public:
     InstanceLock() = default;
-    explicit InstanceLock(HANDLE handle, std::filesystem::path lock_path) noexcept;
+    explicit InstanceLock(
+        HANDLE handle,
+        std::filesystem::path lock_path,
+        std::string instance_id = {},
+        std::string instance_uuid = {}) noexcept;
     ~InstanceLock();
 
     InstanceLock(InstanceLock&& other) noexcept;
@@ -236,11 +240,16 @@ public:
     [[nodiscard]] bool valid() const noexcept {
         return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
     }
+    [[nodiscard]] std::string_view instance_id() const noexcept { return instance_id_; }
+    [[nodiscard]] std::string_view instance_uuid() const noexcept { return instance_uuid_; }
+    [[nodiscard]] const std::filesystem::path& lock_path() const noexcept { return lock_path_; }
     void release() noexcept;
 
 private:
     HANDLE handle_ = INVALID_HANDLE_VALUE;
     std::filesystem::path lock_path_;
+    std::string instance_id_;
+    std::string instance_uuid_;
 };
 
 // RAII Win32 named event allowing Device Manager (or another QivPlayer process) to request

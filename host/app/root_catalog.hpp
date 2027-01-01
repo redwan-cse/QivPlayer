@@ -65,9 +65,17 @@ inline constexpr uint64_t kMagiskV311ResearchBytes = 10679283ULL;
     std::span<const uint8_t> apk_bytes);
 [[nodiscard]] std::expected<std::vector<std::vector<uint8_t>>, std::string>
     parse_apk_signing_block_v2_certs(std::span<const uint8_t> apk_bytes, uint64_t cd_offset);
+// Structural APK Signing Block v2 leaf-certificate extraction ONLY (does NOT perform
+// cryptographic v2 signature verification). MUST be paired with pinned full-file SHA-256
+// (`verify_magisk_apk_against_tuple`) or an external cryptographic verifier
+// (`apksigner` / `verify_release.py`) before trusting any extracted certificate.
 [[nodiscard]] std::expected<std::vector<std::vector<uint8_t>>, std::string>
     extract_apk_v2_signer_certs(std::span<const uint8_t> apk_bytes);
 
+// Structural APK Signing Block v2 leaf-certificate extraction and full-file SHA-256 hashing
+// ONLY (does NOT perform cryptographic v2 signature verification). MUST be paired with pinned
+// full-file SHA-256 (`verify_magisk_apk_against_tuple`) or an external cryptographic verifier
+// (`apksigner` / `verify_release.py`).
 [[nodiscard]] std::expected<ApkV2VerifyResult, std::string> verify_apk_v2_and_sha256(
     const std::filesystem::path& apk_path,
     uint64_t max_bytes = kMaxMagiskApkBytes);

@@ -1448,16 +1448,28 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     return plan;
 }
 
-InstanceLock::InstanceLock(HANDLE handle, std::filesystem::path lock_path) noexcept
-    : handle_(handle), lock_path_(std::move(lock_path)) {}
+InstanceLock::InstanceLock(
+    HANDLE handle,
+    std::filesystem::path lock_path,
+    std::string instance_id,
+    std::string instance_uuid) noexcept
+    : handle_(handle),
+      lock_path_(std::move(lock_path)),
+      instance_id_(std::move(instance_id)),
+      instance_uuid_(std::move(instance_uuid)) {}
 
 InstanceLock::~InstanceLock() {
     release();
 }
 
 InstanceLock::InstanceLock(InstanceLock&& other) noexcept
-    : handle_(other.handle_), lock_path_(std::move(other.lock_path_)) {
+    : handle_(other.handle_),
+      lock_path_(std::move(other.lock_path_)),
+      instance_id_(std::move(other.instance_id_)),
+      instance_uuid_(std::move(other.instance_uuid_)) {
     other.handle_ = INVALID_HANDLE_VALUE;
+    other.instance_id_.clear();
+    other.instance_uuid_.clear();
 }
 
 InstanceLock& InstanceLock::operator=(InstanceLock&& other) noexcept {
@@ -1465,7 +1477,11 @@ InstanceLock& InstanceLock::operator=(InstanceLock&& other) noexcept {
         release();
         handle_ = other.handle_;
         lock_path_ = std::move(other.lock_path_);
+        instance_id_ = std::move(other.instance_id_);
+        instance_uuid_ = std::move(other.instance_uuid_);
         other.handle_ = INVALID_HANDLE_VALUE;
+        other.instance_id_.clear();
+        other.instance_uuid_.clear();
     }
     return *this;
 }
@@ -1475,6 +1491,8 @@ void InstanceLock::release() noexcept {
         CloseHandle(handle_);
         handle_ = INVALID_HANDLE_VALUE;
     }
+    instance_id_.clear();
+    instance_uuid_.clear();
 }
 
 InstanceManager::InstanceManager(std::filesystem::path instances_root)
@@ -1932,6 +1950,43 @@ std::vector<InstanceConfig> InstanceManager::list_instances() const {
     return out;
 }
 
+namespace {
+
+std::string read_instance_uuid_readonly(const std::filesystem::path& cfg_path) noexcept {
+    constexpr size_t kMaxConfigReadBytes = 65536u;
+    try {
+        if (cfg_path.empty() || !is_regular_non_reparse_file(cfg_path)) {
+            return {};
+        }
+        std::ifstream ifs(cfg_path, std::ios::binary);
+        if (!ifs.is_open()) {
+            return {};
+        }
+        std::string text;
+        text.resize(kMaxConfigReadBytes + 1u);
+        ifs.read(text.data(), static_cast<std::streamsize>(text.size()));
+        const auto got = static_cast<size_t>(ifs.gcount());
+        if (got == 0u || got > kMaxConfigReadBytes) {
+            return {};
+        }
+        text.resize(got);
+        FlatJsonReader reader(text);
+        auto kv = reader.parse_object();
+        if (!kv.has_value()) {
+            return {};
+        }
+        const auto it = kv->find("instance_uuid");
+        if (it == kv->end() || !is_valid_instance_uuid(it->second)) {
+            return {};
+        }
+        return it->second;
+    } catch (...) {
+        return {};
+    }
+}
+
+} // namespace
+
 std::expected<InstanceLock, std::string> InstanceManager::acquire_lock(std::string_view id) const {
     if (!is_valid_instance_id(id)) {
         return std::unexpected("Invalid instance id");
@@ -1950,7 +2005,8 @@ std::expected<InstanceLock, std::string> InstanceManager::acquire_lock(std::stri
     if (h == INVALID_HANDLE_VALUE) {
         return std::unexpected("Instance '" + std::string(id) + "' is already running (lock held)");
     }
-    return InstanceLock(h, lp);
+    std::string uuid = read_instance_uuid_readonly(config_path(id));
+    return InstanceLock(h, lp, std::string(id), std::move(uuid));
 }
 
 bool InstanceManager::is_instance_running(std::string_view id) const {

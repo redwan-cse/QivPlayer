@@ -1271,6 +1271,9 @@ std::expected<void, std::string> validate_root_state_record(const RootStateRecor
         (r.generation == 0u || r.last_committed_generation == 0u)) {
         return std::unexpected("state.json developer mode requires committed generation");
     }
+    if (r.generation > 0u && r.last_committed_generation < r.generation) {
+        return std::unexpected("state.json lastCommittedGeneration must be >= generation");
+    }
     return {};
 }
 

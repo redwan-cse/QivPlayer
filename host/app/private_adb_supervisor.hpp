@@ -17,6 +17,18 @@ namespace qiv::app {
 
 inline constexpr uint16_t kDefaultGlobalAdbServerPort = 5037u;
 inline constexpr size_t kMaxWin32CmdlineChars = 32700u;
+inline constexpr size_t kMaxPipeDrainIterationsPerPoll = 16u;
+inline constexpr size_t kMaxPipeDrainBytesPerPoll = 65536u;
+
+// Drains at most `max_iterations` chunks and `max_poll_bytes` from an anonymous Win32 pipe
+// handle (passed as void* to keep Windows headers out of this header) without blocking,
+// retaining up to `max_bytes` total in `dst`. Returns total bytes consumed in this call.
+[[nodiscard]] size_t drain_pipe_nonblocking_bounded(
+    void* pipe_read_handle,
+    std::string& dst,
+    size_t max_bytes,
+    size_t max_iterations = kMaxPipeDrainIterationsPerPoll,
+    size_t max_poll_bytes = kMaxPipeDrainBytesPerPoll);
 
 struct PrivateAdbConfig {
     std::filesystem::path adb_exe;

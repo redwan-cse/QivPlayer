@@ -49,6 +49,10 @@ struct RootWorkspaceInspection {
     uint64_t epoch = 0u;
 };
 
+// Returns true only when GetFileAttributesW explicitly reports operation.json is absent
+// (ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND); all other Win32 errors fail closed.
+[[nodiscard]] bool win32_op_file_is_absent(DWORD attrs, DWORD last_error) noexcept;
+
 // Single-process operation serialization is guarded by an internal mutex; cross-process
 // ownership of mutations must be proven via an exclusive InstanceLock.
 class RootWorkspaceStore {

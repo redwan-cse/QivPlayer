@@ -482,3 +482,46 @@ TEST_CASE("create_unique_private_adb_temp_dir creates distinct exclusive nonce d
     CHECK_FALSE(qiv::app::create_unique_private_adb_temp_dir({}, L"qiv_test_adb").has_value());
     CHECK_FALSE(qiv::app::create_unique_private_adb_temp_dir(tmp.path, {}).has_value());
 }
+
+TEST_CASE("drain_pipe_nonblocking_bounded caps iterations, bytes per poll, and retained output",
+          "[private_adb][phase7b8]") {
+    using qiv::app::drain_pipe_nonblocking_bounded;
+    using qiv::app::kMaxPipeDrainBytesPerPoll;
+
+    std::string dst;
+    CHECK(drain_pipe_nonblocking_bounded(nullptr, dst, 4096u) == 0u);
+    CHECK(drain_pipe_nonblocking_bounded(INVALID_HANDLE_VALUE, dst, 4096u) == 0u);
+
+    HANDLE rd = nullptr;
+    HANDLE wr = nullptr;
+    REQUIRE(CreatePipe(&rd, &wr, nullptr, 131072u) != FALSE);
+
+    const std::string payload(100000u, 'Q');
+    DWORD written = 0u;
+    REQUIRE(WriteFile(wr, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr) != FALSE);
+    REQUIRE(written == payload.size());
+
+    // Zero budgets consume nothing.
+    CHECK(drain_pipe_nonblocking_bounded(rd, dst, payload.size(), 0u, 65536u) == 0u);
+    CHECK(drain_pipe_nonblocking_bounded(rd, dst, payload.size(), 16u, 0u) == 0u);
+
+    // Explicit iteration cap of 2 chunks (2 * 4096 = 8192 bytes) leaves remainder queued.
+    const size_t step1 = drain_pipe_nonblocking_bounded(rd, dst, 4096u, 2u, kMaxPipeDrainBytesPerPoll);
+    CHECK(step1 == 8192u);
+    CHECK(dst.size() == 4096u); // Retained output capped at max_bytes even while draining.
+
+    // Default single-poll call drains strictly <= kMaxPipeDrainBytesPerPoll (65536 bytes).
+    std::string full_dst;
+    const size_t step2 = drain_pipe_nonblocking_bounded(rd, full_dst, payload.size());
+    CHECK(step2 == kMaxPipeDrainBytesPerPoll);
+    CHECK(full_dst.size() == kMaxPipeDrainBytesPerPoll);
+
+    // Remainder (100000 - 8192 - 65536 = 26272 bytes) is still readable on the next poll.
+    const size_t step3 = drain_pipe_nonblocking_bounded(rd, full_dst, payload.size());
+    CHECK(step3 == payload.size() - step1 - step2);
+    CHECK(step1 + step2 + step3 == payload.size());
+    CHECK(drain_pipe_nonblocking_bounded(rd, full_dst, payload.size()) == 0u);
+
+    CloseHandle(wr);
+    CloseHandle(rd);
+}

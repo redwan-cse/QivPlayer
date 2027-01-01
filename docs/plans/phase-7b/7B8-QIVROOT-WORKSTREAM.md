@@ -24,7 +24,7 @@ A developer can opt into root access (**Device Settings → Developer options �
 
 ## 2. QivRoot 0.1.1 — Verified Standalone Baseline
 
-Independently verified read-only against `J:\DevDrive\QivRoot` (`main` @ `c8a700e9e629ae241be8e16a7593289b3f61611c`, clean working tree) and GitHub Actions (`redwan-cse/QivRoot`) on 2027-01-01.
+Independently verified read-only against `..\QivRoot\` (`main` @ `c8a700e9e629ae241be8e16a7593289b3f61611c`, clean working tree) and GitHub Actions (`redwan-cse/QivRoot`) on 2027-01-01.
 
 | Field | Independently Verified Value |
 |---|---|

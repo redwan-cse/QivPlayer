@@ -7,6 +7,7 @@
 
 #include <Windows.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -15,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -26,7 +28,392 @@ constexpr uint64_t kFixtureGeneration = 7u;
 constexpr uint64_t kFixtureLastSequence = 10u;
 constexpr uint64_t kFixtureNowMs = 10000u;
 
-const std::filesystem::path kQivRootFixturesDir{R"(J:\DevDrive\QivRoot\contract\v1\fixtures)"};
+struct EmbeddedFixture {
+    const char* name;
+    bool should_pass;
+    std::string_view json;
+};
+
+constexpr std::array<EmbeddedFixture, 12> kEmbeddedFixtures = {{
+    {"candidate.json", true,
+R"json({
+  "schema": 1,
+  "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "generation": 7,
+  "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "sequence": 11,
+  "requestedMode": "developer",
+  "selectedMode": "stock",
+  "runningMode": "developer",
+  "phase": "verifying",
+  "runtime": {
+    "state": "responding",
+    "source": "daemonVersion",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "manager": {
+    "state": "verified",
+    "source": "packageIdentity",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "buildId": "lab-36",
+  "magiskVersion": "31.1",
+  "qivRootVersion": "0.1.0",
+  "errorCode": null,
+  "retryable": false
+}
+)json"},
+    {"healthy.json", true,
+R"json({
+  "schema": 1,
+  "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "generation": 7,
+  "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "sequence": 11,
+  "requestedMode": null,
+  "selectedMode": "developer",
+  "runningMode": "developer",
+  "phase": "active",
+  "runtime": {
+    "state": "responding",
+    "source": "daemonVersion",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "manager": {
+    "state": "verified",
+    "source": "packageIdentity",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "buildId": "lab-36",
+  "magiskVersion": "31.1",
+  "qivRootVersion": "0.1.0",
+  "errorCode": null,
+  "retryable": false
+}
+)json"},
+    {"incompatible.json", true,
+R"json({
+  "schema": 1,
+  "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "generation": 7,
+  "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "sequence": 11,
+  "requestedMode": null,
+  "selectedMode": "developer",
+  "runningMode": "developer",
+  "phase": "degraded",
+  "runtime": {
+    "state": "responding",
+    "source": "daemonVersion",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "manager": {
+    "state": "incompatible",
+    "source": "packageIdentity",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "buildId": "lab-36",
+  "magiskVersion": "31.1",
+  "qivRootVersion": "0.1.0",
+  "errorCode": "incompatible",
+  "retryable": true
+}
+)json"},
+    {"manager-only.json", true,
+R"json({
+  "schema": 1,
+  "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "generation": 7,
+  "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "sequence": 11,
+  "requestedMode": null,
+  "selectedMode": "developer",
+  "runningMode": "developer",
+  "phase": "degraded",
+  "runtime": {
+    "state": "absent",
+    "source": "daemonVersion",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "manager": {
+    "state": "verified",
+    "source": "packageIdentity",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "buildId": "lab-36",
+  "magiskVersion": "31.1",
+  "qivRootVersion": "0.1.0",
+  "errorCode": "runtimeUnavailable",
+  "retryable": true
+}
+)json"},
+    {"missing-manager.json", true,
+R"json({
+  "schema": 1,
+  "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "generation": 7,
+  "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "sequence": 11,
+  "requestedMode": null,
+  "selectedMode": "developer",
+  "runningMode": "developer",
+  "phase": "degraded",
+  "runtime": {
+    "state": "responding",
+    "source": "daemonVersion",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "manager": {
+    "state": "absent",
+    "source": "packageIdentity",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "buildId": "lab-36",
+  "magiskVersion": "31.1",
+  "qivRootVersion": "0.1.0",
+  "errorCode": "managerUnavailable",
+  "retryable": true
+}
+)json"},
+    {"recovery.json", true,
+R"json({
+  "schema": 1,
+  "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "generation": 7,
+  "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "sequence": 11,
+  "requestedMode": null,
+  "selectedMode": "developer",
+  "runningMode": "unknown",
+  "phase": "recoveryRequired",
+  "runtime": {
+    "state": "unknown",
+    "source": "daemonVersion",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "manager": {
+    "state": "unknown",
+    "source": "packageIdentity",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "buildId": "lab-36",
+  "magiskVersion": null,
+  "qivRootVersion": "0.1.0",
+  "errorCode": "ambiguousPair",
+  "retryable": false
+}
+)json"},
+    {"stale-runtime.json", true,
+R"json({
+  "schema": 1,
+  "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "generation": 7,
+  "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "sequence": 11,
+  "requestedMode": null,
+  "selectedMode": "developer",
+  "runningMode": "developer",
+  "phase": "degraded",
+  "runtime": {
+    "state": "responding",
+    "source": "daemonVersion",
+    "observedAtMs": 9000,
+    "expiresAtMs": 10000
+  },
+  "manager": {
+    "state": "verified",
+    "source": "packageIdentity",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "buildId": "lab-36",
+  "magiskVersion": "31.1",
+  "qivRootVersion": "0.1.0",
+  "errorCode": "runtimeUnavailable",
+  "retryable": true
+}
+)json"},
+    {"stock.json", true,
+R"json({
+  "schema": 1,
+  "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "generation": 7,
+  "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "sequence": 11,
+  "requestedMode": null,
+  "selectedMode": "stock",
+  "runningMode": "stock",
+  "phase": "off",
+  "runtime": {
+    "state": "absent",
+    "source": "daemonVersion",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "manager": {
+    "state": "absent",
+    "source": "packageIdentity",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "buildId": "lab-36",
+  "magiskVersion": null,
+  "qivRootVersion": "0.1.0",
+  "errorCode": null,
+  "retryable": false
+}
+)json"},
+    {"stopped.json", true,
+R"json({
+  "schema": 1,
+  "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "generation": 7,
+  "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "sequence": 11,
+  "requestedMode": null,
+  "selectedMode": "stock",
+  "runningMode": "stopped",
+  "phase": "off",
+  "runtime": {
+    "state": "unknown",
+    "source": "daemonVersion",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "manager": {
+    "state": "unknown",
+    "source": "packageIdentity",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "buildId": "lab-36",
+  "magiskVersion": null,
+  "qivRootVersion": "0.1.0",
+  "errorCode": null,
+  "retryable": false
+}
+)json"},
+    {"invalid-action.json", false,
+R"json({
+  "schema": 1,
+  "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "generation": 7,
+  "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "sequence": 11,
+  "requestedMode": null,
+  "selectedMode": "developer",
+  "runningMode": "developer",
+  "phase": "active",
+  "runtime": {
+    "state": "responding",
+    "source": "daemonVersion",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "manager": {
+    "state": "verified",
+    "source": "packageIdentity",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "buildId": "lab-36",
+  "magiskVersion": "31.1",
+  "qivRootVersion": "0.1.0",
+  "errorCode": null,
+  "retryable": false,
+  "action": "switch"
+}
+)json"},
+    {"invalid-active.json", false,
+R"json({
+  "schema": 1,
+  "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "generation": 7,
+  "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "sequence": 11,
+  "requestedMode": null,
+  "selectedMode": "stock",
+  "runningMode": "developer",
+  "phase": "active",
+  "runtime": {
+    "state": "responding",
+    "source": "daemonVersion",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "manager": {
+    "state": "verified",
+    "source": "packageIdentity",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "buildId": "lab-36",
+  "magiskVersion": "31.1",
+  "qivRootVersion": "0.1.0",
+  "errorCode": null,
+  "retryable": false
+}
+)json"},
+    {"invalid-schema.json", false,
+R"json({
+  "schema": 2,
+  "instanceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "generation": 7,
+  "bootId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "sequence": 11,
+  "requestedMode": null,
+  "selectedMode": "developer",
+  "runningMode": "developer",
+  "phase": "active",
+  "runtime": {
+    "state": "responding",
+    "source": "daemonVersion",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "manager": {
+    "state": "verified",
+    "source": "packageIdentity",
+    "observedAtMs": 9000,
+    "expiresAtMs": 12000
+  },
+  "buildId": "lab-36",
+  "magiskVersion": "31.1",
+  "qivRootVersion": "0.1.0",
+  "errorCode": null,
+  "retryable": false
+}
+)json"},
+}};
+
+std::optional<std::filesystem::path> get_env_fixtures_dir() {
+    const DWORD needed = GetEnvironmentVariableW(L"QIV_ROOT_FIXTURES_DIR", nullptr, 0u);
+    if (needed == 0u) {
+        return std::nullopt;
+    }
+    std::wstring buf(needed, L'\0');
+    const DWORD written = GetEnvironmentVariableW(L"QIV_ROOT_FIXTURES_DIR", buf.data(), needed);
+    if (written == 0u || written >= needed) {
+        return std::nullopt;
+    }
+    buf.resize(written);
+    if (buf.empty()) {
+        return std::nullopt;
+    }
+    return std::filesystem::path(std::move(buf));
+}
 
 struct TempDir {
     std::filesystem::path path;
@@ -190,30 +577,22 @@ struct WorkspaceFixture {
 } // namespace
 
 TEST_CASE("Root status contract matches all 12 QivRoot v1 fixtures", "[root_workspace][phase7b8]") {
-    const std::vector<std::pair<const char*, bool>> fixtures = {
-        {"candidate.json", true},
-        {"healthy.json", true},
-        {"incompatible.json", true},
-        {"manager-only.json", true},
-        {"missing-manager.json", true},
-        {"recovery.json", true},
-        {"stale-runtime.json", true},
-        {"stock.json", true},
-        {"stopped.json", true},
-        {"invalid-action.json", false},
-        {"invalid-active.json", false},
-        {"invalid-schema.json", false},
-    };
-
     const auto session = make_fixture_session();
-    std::error_code ec;
-    REQUIRE(std::filesystem::is_directory(kQivRootFixturesDir, ec));
+    const auto env_dir = get_env_fixtures_dir();
+    if (env_dir.has_value()) {
+        std::error_code ec;
+        REQUIRE(std::filesystem::is_directory(*env_dir, ec));
+        REQUIRE_FALSE(ec);
+    }
 
-    for (const auto& [name, should_pass] : fixtures) {
-        INFO("Fixture: " << name);
-        const std::string body = read_file_bytes(kQivRootFixturesDir / name);
-        const auto parsed = qiv::app::parse_root_status_json(body, session);
-        if (should_pass) {
+    for (const auto& fx : kEmbeddedFixtures) {
+        INFO("Fixture: " << fx.name);
+        if (env_dir.has_value()) {
+            const std::string disk_body = read_file_bytes(*env_dir / fx.name);
+            CHECK(disk_body == fx.json);
+        }
+        const auto parsed = qiv::app::parse_root_status_json(fx.json, session);
+        if (fx.should_pass) {
             REQUIRE(parsed.has_value());
             CHECK(qiv::app::validate_root_status_snapshot(*parsed).has_value());
             const auto serialized = qiv::app::serialize_root_status_json(*parsed);
@@ -224,7 +603,7 @@ TEST_CASE("Root status contract matches all 12 QivRoot v1 fixtures", "[root_work
             CHECK(roundtrip->phase == parsed->phase);
             CHECK(roundtrip->error_code == parsed->error_code);
             CHECK(roundtrip->sequence == parsed->sequence);
-            if (std::string_view(name) == "stale-runtime.json") {
+            if (std::string_view(fx.name) == "stale-runtime.json") {
                 CHECK(qiv::app::effective_runtime_state(*parsed, kFixtureNowMs) ==
                       qiv::app::RootRuntimeState::Unknown);
                 CHECK(qiv::app::effective_manager_state(*parsed, kFixtureNowMs) ==
@@ -844,4 +1223,196 @@ TEST_CASE("RootWorkspaceStore hardening: unicode dirnames, monotonic reopen epoc
     auto exit_noop = store.record_writer_exit(fx.cfg.instance_uuid, boot2);
     REQUIRE(exit_noop.has_value());
     CHECK_FALSE(std::filesystem::exists(op_path));
+}
+
+TEST_CASE("win32_op_file_is_absent fails closed on non-absence Win32 errors",
+          "[root_workspace][phase7b8]") {
+    using qiv::app::win32_op_file_is_absent;
+
+    CHECK(win32_op_file_is_absent(INVALID_FILE_ATTRIBUTES, ERROR_FILE_NOT_FOUND));
+    CHECK(win32_op_file_is_absent(INVALID_FILE_ATTRIBUTES, ERROR_PATH_NOT_FOUND));
+
+    CHECK_FALSE(win32_op_file_is_absent(INVALID_FILE_ATTRIBUTES, ERROR_ACCESS_DENIED));
+    CHECK_FALSE(win32_op_file_is_absent(INVALID_FILE_ATTRIBUTES, ERROR_SHARING_VIOLATION));
+    CHECK_FALSE(win32_op_file_is_absent(INVALID_FILE_ATTRIBUTES, ERROR_LOCK_VIOLATION));
+    CHECK_FALSE(win32_op_file_is_absent(INVALID_FILE_ATTRIBUTES, ERROR_IO_DEVICE));
+
+    CHECK_FALSE(win32_op_file_is_absent(FILE_ATTRIBUTE_NORMAL, ERROR_SUCCESS));
+    CHECK_FALSE(win32_op_file_is_absent(FILE_ATTRIBUTE_NORMAL, ERROR_FILE_NOT_FOUND));
+}
+
+TEST_CASE("Monotonic generation guards reject regressive Update and inconsistent state.json",
+          "[root_workspace][phase7b8]") {
+    WorkspaceFixture fx("qiv_root_monotonic");
+    auto store = fx.make_store();
+    const auto lock = fx.mgr.acquire_lock("default");
+    REQUIRE(lock.has_value());
+
+    // validate_root_state_record() and parse_root_state_json() reject lastCommittedGeneration < generation.
+    {
+        qiv::app::RootStateRecord bad{};
+        bad.schema = 1u;
+        bad.instance_uuid = fx.cfg.instance_uuid;
+        bad.selected_mode = qiv::app::RootMode::Developer;
+        bad.generation = 5u;
+        bad.last_committed_generation = 4u;
+        bad.epoch = 5u;
+        bad.ambiguous = false;
+        CHECK_FALSE(qiv::app::validate_root_state_record(bad).has_value());
+        CHECK_FALSE(qiv::app::serialize_root_state_json(bad).has_value());
+
+        const std::string bad_json =
+            std::string(R"({"schema":1,"instanceUuid":")") + fx.cfg.instance_uuid +
+            R"(","selectedMode":"developer","generation":5,"lastCommittedGeneration":4,"epoch":5,"ambiguous":false})";
+        CHECK_FALSE(qiv::app::parse_root_state_json(bad_json).has_value());
+
+        bad.last_committed_generation = 5u;
+        CHECK(qiv::app::validate_root_state_record(bad).has_value());
+        bad.last_committed_generation = 6u;
+        CHECK(qiv::app::validate_root_state_record(bad).has_value());
+    }
+
+    // Enable & commit gen1, then update & commit gen2.
+    const std::string boot1 = qiv::app::generate_instance_uuid();
+    auto en = store.begin_enable(
+        *lock, fx.mgr, "default", fx.derived_ramdisk_v1, fx.template_userdata,
+        make_hashes('1'), boot1);
+    REQUIRE(en.has_value());
+    const uint64_t gen1 = *en->pending_generation;
+    REQUIRE(store.commit_candidate(*lock, fx.cfg.instance_uuid, boot1, true, true).has_value());
+
+    const std::string boot2 = qiv::app::generate_instance_uuid();
+    auto up = store.begin_update(
+        *lock, fx.cfg.instance_uuid, gen1, fx.derived_ramdisk_v2, make_hashes('2'), boot2);
+    REQUIRE(up.has_value());
+    const uint64_t gen2 = *up->pending_generation;
+    REQUIRE(gen2 > gen1);
+    auto c2 = store.commit_candidate(*lock, fx.cfg.instance_uuid, boot2, true, true);
+    REQUIRE(c2.has_value());
+    REQUIRE(c2->committed_generation == gen2);
+
+    const auto op_path = fx.mgr.developer_instance_dir(fx.cfg.instance_uuid) / "operation.json";
+    const std::string boot3 = qiv::app::generate_instance_uuid();
+    {
+        // Older candidate generation (< st.generation) with higher epoch must be rejected by commit_candidate().
+        qiv::app::RootOperationRecord regressive{};
+        regressive.schema = 1u;
+        regressive.instance_uuid = fx.cfg.instance_uuid;
+        regressive.kind = qiv::app::RootOperationKind::Update;
+        regressive.epoch = c2->epoch + 10u;
+        regressive.candidate_generation = gen1;
+        regressive.source_generation = gen2;
+        regressive.boot_id = boot3;
+        regressive.stage = qiv::app::RootOperationStage::Published;
+        const auto op_json = qiv::app::serialize_root_operation_json(regressive);
+        REQUIRE(op_json.has_value());
+        write_file_bytes(op_path, *op_json);
+        auto res = store.commit_candidate(*lock, fx.cfg.instance_uuid, boot3, true, true);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == qiv::app::RootErrorCode::AmbiguousPair);
+        CHECK(res.error().message.find("does not advance") != std::string::npos);
+    }
+    {
+        // Equal candidate generation (== st.generation) with higher epoch must fail closed too.
+        const std::string eq_json =
+            std::string(R"({"schema":1,"instanceUuid":")") + fx.cfg.instance_uuid +
+            R"(","kind":"update","epoch":)" + std::to_string(c2->epoch + 11u) +
+            R"(,"candidateGeneration":)" + std::to_string(gen2) +
+            R"(,"sourceGeneration":)" + std::to_string(gen2) +
+            R"(,"bootId":")" + boot3 + R"(","stage":"published","writerExited":false})";
+        CHECK_FALSE(qiv::app::parse_root_operation_json(eq_json).has_value());
+        write_file_bytes(op_path, eq_json);
+        auto res = store.commit_candidate(*lock, fx.cfg.instance_uuid, boot3, true, true);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == qiv::app::RootErrorCode::AmbiguousPair);
+    }
+}
+
+TEST_CASE("InstanceLock binds to instance id and UUID and RootWorkspaceStore rejects cross-instance locks",
+          "[root_workspace][phase7b8]") {
+    WorkspaceFixture fx("qiv_root_lock_bind");
+    auto store = fx.make_store();
+
+    auto inst_b_res = fx.mgr.create_instance("Second", fx.template_userdata);
+    REQUIRE(inst_b_res.has_value());
+    const auto inst_b = *inst_b_res;
+    REQUIRE(qiv::app::is_valid_instance_uuid(inst_b.instance_uuid));
+    REQUIRE(inst_b.instance_uuid != fx.cfg.instance_uuid);
+
+    auto lock_a = fx.mgr.acquire_lock("default");
+    REQUIRE(lock_a.has_value());
+    CHECK(lock_a->valid());
+    CHECK(lock_a->instance_id() == "default");
+    CHECK(lock_a->instance_uuid() == fx.cfg.instance_uuid);
+    CHECK(lock_a->lock_path() == fx.mgr.lock_path("default"));
+
+    // Move semantics transfer binding and clear moved-from state.
+    qiv::app::InstanceLock moved_a = std::move(*lock_a);
+    CHECK_FALSE(lock_a->valid());
+    CHECK(lock_a->instance_id().empty());
+    CHECK(lock_a->instance_uuid().empty());
+    CHECK(moved_a.valid());
+    CHECK(moved_a.instance_id() == "default");
+    CHECK(moved_a.instance_uuid() == fx.cfg.instance_uuid);
+
+    const std::string boot_b = qiv::app::generate_instance_uuid();
+    auto en_wrong = store.begin_enable(
+        moved_a, fx.mgr, inst_b.id, fx.derived_ramdisk_v1, fx.template_userdata,
+        make_hashes('a'), boot_b);
+    REQUIRE_FALSE(en_wrong.has_value());
+    CHECK(en_wrong.error().code == qiv::app::RootErrorCode::Busy);
+
+    auto up_wrong = store.begin_update(
+        moved_a, inst_b.instance_uuid, 1u, fx.derived_ramdisk_v2, make_hashes('b'), boot_b);
+    REQUIRE_FALSE(up_wrong.has_value());
+    CHECK(up_wrong.error().code == qiv::app::RootErrorCode::Busy);
+
+    auto reopen_wrong = store.begin_reopen(moved_a, inst_b.instance_uuid, 1u, boot_b);
+    REQUIRE_FALSE(reopen_wrong.has_value());
+    CHECK(reopen_wrong.error().code == qiv::app::RootErrorCode::Busy);
+
+    auto commit_wrong = store.commit_candidate(moved_a, inst_b.instance_uuid, boot_b, true, true);
+    REQUIRE_FALSE(commit_wrong.has_value());
+    CHECK(commit_wrong.error().code == qiv::app::RootErrorCode::Busy);
+
+    auto rec_wrong = store.reconcile_after_crash(moved_a, inst_b.instance_uuid);
+    REQUIRE_FALSE(rec_wrong.has_value());
+    CHECK(rec_wrong.error().code == qiv::app::RootErrorCode::Busy);
+
+    // Prepare a real pending workspace on Instance B using its own lock; Instance A's lock must still fail Busy.
+    {
+        auto lock_b = fx.mgr.acquire_lock(inst_b.id);
+        REQUIRE(lock_b.has_value());
+        auto en_b = store.begin_enable(
+            *lock_b, fx.mgr, inst_b.id, fx.derived_ramdisk_v1, fx.template_userdata,
+            make_hashes('c'), boot_b);
+        REQUIRE(en_b.has_value());
+        auto commit_wrong_live = store.commit_candidate(moved_a, inst_b.instance_uuid, boot_b, true, true);
+        REQUIRE_FALSE(commit_wrong_live.has_value());
+        CHECK(commit_wrong_live.error().code == qiv::app::RootErrorCode::Busy);
+    }
+
+    // acquire_lock() must NOT mutate instance.json when instance_uuid is absent.
+    const std::string legacy_id = "legacy-no-uuid";
+    const auto legacy_cfg_path = fx.mgr.config_path(legacy_id);
+    const std::string legacy_json = R"({"id":"legacy-no-uuid","name":"Legacy"})";
+    write_file_bytes(legacy_cfg_path, legacy_json);
+    write_file_bytes(fx.mgr.userdata_path(legacy_id), "LEGACY_UD");
+    auto legacy_lock = fx.mgr.acquire_lock(legacy_id);
+    REQUIRE(legacy_lock.has_value());
+    CHECK(legacy_lock->instance_id() == legacy_id);
+    CHECK(legacy_lock->instance_uuid().empty());
+    CHECK(read_file_bytes(legacy_cfg_path) == legacy_json);
+    auto legacy_en = store.begin_enable(
+        *legacy_lock, fx.mgr, legacy_id, fx.derived_ramdisk_v1, fx.template_userdata,
+        make_hashes('d'), boot_b);
+    REQUIRE_FALSE(legacy_en.has_value());
+    CHECK(legacy_en.error().code == qiv::app::RootErrorCode::Busy);
+    CHECK(read_file_bytes(legacy_cfg_path) == legacy_json);
+
+    // release() clears identity binding.
+    moved_a.release();
+    CHECK_FALSE(moved_a.valid());
+    CHECK(moved_a.instance_id().empty());
+    CHECK(moved_a.instance_uuid().empty());
 }

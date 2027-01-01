@@ -886,7 +886,27 @@ std::expected<void, RootWorkspaceError> stage_and_publish_generation(
     return {};
 }
 
+bool lock_matches_uuid(const InstanceLock& lock, std::string_view instance_uuid) noexcept {
+    return lock.valid() &&
+           !lock.instance_uuid().empty() &&
+           lock.instance_uuid() == instance_uuid;
+}
+
+bool lock_matches_instance(
+    const InstanceLock& lock,
+    std::string_view instance_id,
+    std::string_view instance_uuid) noexcept {
+    return lock_matches_uuid(lock, instance_uuid) &&
+           !lock.instance_id().empty() &&
+           lock.instance_id() == instance_id;
+}
+
 } // namespace
+
+bool win32_op_file_is_absent(DWORD attrs, DWORD last_error) noexcept {
+    return attrs == INVALID_FILE_ATTRIBUTES &&
+           (last_error == ERROR_FILE_NOT_FOUND || last_error == ERROR_PATH_NOT_FOUND);
+}
 
 RootWorkspaceStore::RootWorkspaceStore(std::filesystem::path developer_root)
     : developer_root_(std::move(developer_root)) {}
@@ -910,8 +930,9 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::b
     const RootGenerationHashes& hashes,
     std::string_view boot_id,
     RootFaultPoint fault) {
-    if (!lock.valid()) {
-        return std::unexpected(make_err(RootErrorCode::Busy, "exclusive InstanceLock required"));
+    if (!lock.valid() || lock.instance_id() != instance_id || lock.instance_uuid().empty()) {
+        return std::unexpected(make_err(
+            RootErrorCode::Busy, "exclusive InstanceLock required for target instance"));
     }
     std::lock_guard<std::mutex> guard(op_mu_);
     auto cfg = mgr.load_stock_instance_strict(instance_id);
@@ -920,6 +941,10 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::b
     }
     if (!is_valid_instance_uuid(cfg->instance_uuid) || !is_valid_instance_uuid(boot_id)) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance or boot UUID"));
+    }
+    if (!lock_matches_instance(lock, instance_id, cfg->instance_uuid)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Busy, "InstanceLock does not match target instance UUID"));
     }
     if (auto hv = validate_root_generation_hashes(hashes); !hv.has_value()) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, hv.error()));
@@ -1030,6 +1055,10 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::b
     if (!is_valid_instance_uuid(instance_uuid) || !is_valid_instance_uuid(boot_id)) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance or boot UUID"));
     }
+    if (!lock_matches_uuid(lock, instance_uuid)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Busy, "InstanceLock does not match target instance UUID"));
+    }
     if (source_generation == 0u || source_generation > kMaxRootSafeInt) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid source generation"));
     }
@@ -1137,6 +1166,10 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::b
     if (!is_valid_instance_uuid(instance_uuid) || !is_valid_instance_uuid(boot_id)) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance or boot UUID"));
     }
+    if (!lock_matches_uuid(lock, instance_uuid)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Busy, "InstanceLock does not match target instance UUID"));
+    }
     if (target_generation == 0u || target_generation > kMaxRootSafeInt) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid target generation"));
     }
@@ -1208,6 +1241,10 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::c
     if (!is_valid_instance_uuid(instance_uuid) || !is_valid_instance_uuid(boot_id)) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance or boot UUID"));
     }
+    if (!lock_matches_uuid(lock, instance_uuid)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Busy, "InstanceLock does not match target instance UUID"));
+    }
 
     auto loaded = load_workspace_state(developer_root_, instance_uuid);
     if (!loaded.has_value()) {
@@ -1240,10 +1277,12 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::c
                 }
                 break;
             case RootOperationKind::Update:
-                if (st.selected_mode != RootMode::Developer || op.source_generation != st.generation) {
+                if (st.selected_mode != RootMode::Developer ||
+                    op.source_generation != st.generation ||
+                    op.candidate_generation <= st.generation) {
                     return std::unexpected(make_err(
                         RootErrorCode::AmbiguousPair,
-                        "update candidate sourceGeneration does not match committed state"));
+                        "update candidate generation does not advance committed state"));
                 }
                 break;
             case RootOperationKind::Reopen:
@@ -1375,13 +1414,20 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::r
         return loaded->insp;
     }
     const auto op_path = ws_dir_for(developer_root_, instance_uuid) / kOperationFile;
-    if (GetFileAttributesW(op_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        // Never recreate operation.json if a commit/reconcile already cleared it.
-        auto refreshed = load_workspace_state(developer_root_, instance_uuid);
-        if (!refreshed.has_value()) {
-            return std::unexpected(refreshed.error());
+    const DWORD op_attrs = GetFileAttributesW(op_path.c_str());
+    if (op_attrs == INVALID_FILE_ATTRIBUTES) {
+        const DWORD op_err = GetLastError();
+        if (win32_op_file_is_absent(op_attrs, op_err)) {
+            // Never recreate operation.json if a commit/reconcile already cleared it.
+            auto refreshed = load_workspace_state(developer_root_, instance_uuid);
+            if (!refreshed.has_value()) {
+                return std::unexpected(refreshed.error());
+            }
+            return refreshed->insp;
         }
-        return refreshed->insp;
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "operation.json attributes could not be verified while recording writer exit"));
     }
     if (auto r = check_no_reparse_if_exists(op_path, false, true); !r.has_value()) {
         return std::unexpected(r.error());
@@ -1442,6 +1488,13 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::r
         return std::unexpected(make_err(RootErrorCode::Busy, "exclusive InstanceLock required"));
     }
     std::lock_guard<std::mutex> guard(op_mu_);
+    if (!is_valid_instance_uuid(instance_uuid)) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance UUID"));
+    }
+    if (!lock_matches_uuid(lock, instance_uuid)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Busy, "InstanceLock does not match target instance UUID"));
+    }
     auto loaded = load_workspace_state(developer_root_, instance_uuid);
     if (!loaded.has_value()) {
         return std::unexpected(loaded.error());
@@ -1598,12 +1651,23 @@ std::expected<void, RootWorkspaceError> RootWorkspaceStore::remove_developer_wor
     if (!is_valid_instance_uuid(cfg->instance_uuid)) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance UUID"));
     }
+    if (!lock->valid() || lock->instance_id() != instance_id ||
+        (!lock->instance_uuid().empty() && lock->instance_uuid() != cfg->instance_uuid)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Busy, "InstanceLock does not match target instance"));
+    }
     const auto ws_dir = ws_dir_for(developer_root_, cfg->instance_uuid);
     if (auto tree_ok = check_tree_no_reparse(developer_root_, ws_dir); !tree_ok.has_value()) {
         return tree_ok;
     }
     std::error_code ec;
-    if (!std::filesystem::exists(ws_dir, ec)) {
+    const bool exists = std::filesystem::exists(ws_dir, ec);
+    if (ec) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "failed checking developer workspace directory before removal"));
+    }
+    if (!exists) {
         return {};
     }
     std::filesystem::remove_all(ws_dir, ec);

@@ -533,25 +533,12 @@ bool wait_for_loopback_server_ready(uint16_t port, HANDLE server_proc, uint32_t 
 }
 
 void drain_pipe_nonblocking(HANDLE pipe_read, std::string& dst, size_t max_bytes) {
-    if (pipe_read == nullptr || pipe_read == INVALID_HANDLE_VALUE) {
-        return;
-    }
-    std::array<char, kPipeChunkBytes> buf{};
-    for (;;) {
-        DWORD avail = 0u;
-        if (PeekNamedPipe(pipe_read, nullptr, 0u, nullptr, &avail, nullptr) == FALSE || avail == 0u) {
-            break;
-        }
-        const DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
-        DWORD got = 0u;
-        if (ReadFile(pipe_read, buf.data(), to_read, &got, nullptr) == FALSE || got == 0u) {
-            break;
-        }
-        if (dst.size() < max_bytes) {
-            const size_t keep = std::min<size_t>(got, max_bytes - dst.size());
-            dst.append(buf.data(), keep);
-        }
-    }
+    (void)drain_pipe_nonblocking_bounded(
+        pipe_read,
+        dst,
+        max_bytes,
+        kMaxPipeDrainIterationsPerPoll,
+        kMaxPipeDrainBytesPerPoll);
 }
 
 bool create_inheritable_write_pipe(ScopedWinHandle& rd_out, ScopedWinHandle& wr_out) {
@@ -574,6 +561,43 @@ bool create_inheritable_write_pipe(ScopedWinHandle& rd_out, ScopedWinHandle& wr_
 }
 
 } // namespace
+
+size_t drain_pipe_nonblocking_bounded(
+    void* pipe_read_handle,
+    std::string& dst,
+    size_t max_bytes,
+    size_t max_iterations,
+    size_t max_poll_bytes) {
+    auto pipe_read = static_cast<HANDLE>(pipe_read_handle);
+    if (pipe_read == nullptr || pipe_read == INVALID_HANDLE_VALUE ||
+        max_iterations == 0u || max_poll_bytes == 0u) {
+        return 0u;
+    }
+    std::array<char, kPipeChunkBytes> buf{};
+    size_t drained = 0u;
+    for (size_t iter = 0u; iter < max_iterations && drained < max_poll_bytes; ++iter) {
+        DWORD avail = 0u;
+        if (PeekNamedPipe(pipe_read, nullptr, 0u, nullptr, &avail, nullptr) == FALSE || avail == 0u) {
+            break;
+        }
+        const size_t budget = max_poll_bytes - drained;
+        const DWORD to_read = static_cast<DWORD>(std::min<size_t>({
+            static_cast<size_t>(avail),
+            buf.size(),
+            budget,
+        }));
+        DWORD got = 0u;
+        if (ReadFile(pipe_read, buf.data(), to_read, &got, nullptr) == FALSE || got == 0u) {
+            break;
+        }
+        drained += got;
+        if (dst.size() < max_bytes) {
+            const size_t keep = std::min<size_t>(got, max_bytes - dst.size());
+            dst.append(buf.data(), keep);
+        }
+    }
+    return drained;
+}
 
 bool listener_table_confirms_pid(
     std::span<const TcpListenerEntry> listeners,
@@ -1044,8 +1068,15 @@ std::expected<PrivateAdbCommandResult, std::string> PrivateAdbSupervisor::execut
         }
         const DWORD wait_rc = WaitForSingleObject(proc.h, kPollWaitSliceMs);
         if (wait_rc == WAIT_OBJECT_0) {
-            drain_pipe_nonblocking(stdout_rd.h, result.stdout_text, max_output_bytes);
-            drain_pipe_nonblocking(stderr_rd.h, result.stderr_text, max_output_bytes);
+            const size_t exit_cap_bytes = std::max<size_t>(
+                kMaxPipeDrainBytesPerPoll, std::min<size_t>(max_output_bytes, 1024u * 1024u));
+            const size_t exit_cap_iters = std::max<size_t>(
+                kMaxPipeDrainIterationsPerPoll,
+                (exit_cap_bytes + kPipeChunkBytes - 1u) / kPipeChunkBytes);
+            (void)drain_pipe_nonblocking_bounded(
+                stdout_rd.h, result.stdout_text, max_output_bytes, exit_cap_iters, exit_cap_bytes);
+            (void)drain_pipe_nonblocking_bounded(
+                stderr_rd.h, result.stderr_text, max_output_bytes, exit_cap_iters, exit_cap_bytes);
             break;
         }
         if (std::chrono::steady_clock::now() >= deadline) {
