@@ -357,12 +357,57 @@ qiv::app::RootTupleEntry make_tuple_for_apk(
 
 } // namespace
 
-TEST_CASE("builtin_approved_root_catalog starts empty and URL allowlist is strict", "[root_catalog][phase7b8]") {
+TEST_CASE("builtin_approved_root_catalog registers single G0/G1 qualified tuple and URL allowlist is strict", "[root_catalog][phase7b8]") {
     using namespace qiv::app;
 
-    CHECK(builtin_approved_root_catalog().empty());
+    const auto catalog = builtin_approved_root_catalog();
+    REQUIRE(catalog.size() == 1u);
+    const RootTupleEntry& q = catalog[0];
+    CHECK(q.tuple_id == "qivplayer-aosp16-7b8-x86_64-magisk31.1-qivroot0.1.1");
+    CHECK(q.host_commit == "4f75169");
+    CHECK(q.abi == "x86_64");
+    CHECK(q.system_sha256 == "5fd5fbf0a86bbae8930785d2c59b7bcca01b0dae11f437a71371fd137a06ea52");
+    CHECK(q.vendor_sha256 == "36a3e1de5d28f5521baff16f70ebc8118fe88e7e57f8aee384083c4ba0d573bd");
+    CHECK(q.pristine_ramdisk_sha256 == "fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53");
+    CHECK(q.kernel_sha256 == "32767c092d8669f25e4b282e870ddc7f41986b3deaeb50b868d0e6b7215b5399");
+    CHECK(q.userdata_template_sha256 == "cddf1e0e6484caf1fe5346355b6794b5aacebb1d9ae162fddc8a0b4e13294ed1");
+    CHECK(q.derived_ramdisk_sha256 == "71c937dd238946d95cd3178dc7e825bdff9dd928a986ae38e08f611150a57754");
+    CHECK(q.qivroot_apk_sha256 == "4a54a95a35d4c3158feaf56d4125b8a5551a013a482c1911ba36d02ad8516576");
+    CHECK(q.qivroot_signer_sha256 == "46e3194ec1843cafa78b27b4b0f35fbb2f3c7afbdee8e5668846c8b909e83be8");
+    CHECK(q.magisk_version == "31.1");
+    CHECK(q.magisk_version_code == 31100u);
+    CHECK(q.magisk_url == kValidMagiskUrl);
+    CHECK(is_allowed_magisk_download_url(q.magisk_url));
+    CHECK(q.magisk_apk_sha256 == kMagiskV311ResearchSha256);
+    CHECK(q.magisk_signer_sha256 == kMagiskV311ResearchSignerSha256);
+    CHECK(q.magisk_expected_bytes == kMagiskV311ResearchBytes);
 
-    // Research candidate constants stay exact and unapproved.
+    // Lookup helpers match exact qualified tuple and fail closed on any mismatch.
+    CHECK(find_approved_root_tuple_by_id(q.tuple_id) == &q);
+    CHECK(find_approved_root_tuple_by_id("unknown-tuple") == nullptr);
+    CHECK(find_approved_root_tuple_by_id("") == nullptr);
+    CHECK(find_approved_root_tuple_for_hashes(
+              q.kernel_sha256,
+              q.system_sha256,
+              q.vendor_sha256,
+              q.derived_ramdisk_sha256,
+              q.userdata_template_sha256) == &q);
+    std::string bad_hash = q.system_sha256;
+    bad_hash[0] = (bad_hash[0] == '0') ? '1' : '0';
+    CHECK(find_approved_root_tuple_for_hashes(
+              q.kernel_sha256,
+              bad_hash,
+              q.vendor_sha256,
+              q.derived_ramdisk_sha256,
+              q.userdata_template_sha256) == nullptr);
+    CHECK(find_approved_root_tuple_for_hashes(
+              q.kernel_sha256,
+              q.system_sha256,
+              q.vendor_sha256,
+              q.pristine_ramdisk_sha256,
+              q.userdata_template_sha256) == nullptr);
+
+    // Pinned Magisk v31.1 constants stay exact.
     CHECK(kMagiskV311ResearchSha256 == "89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7");
     CHECK(kMagiskV311ResearchSignerSha256 == "b4cb83b4dad99f997dbe872f013aa16c14eec41d167021f371f7e1330f273ee6");
     CHECK(kMagiskV311ResearchBytes == 10679283ULL);

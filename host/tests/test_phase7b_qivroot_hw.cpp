@@ -448,10 +448,12 @@ TEST_CASE(
     }
     const auto& plan = *plan_res;
 
-    // Preflight: verify IMAGE_MANIFEST.json ABI, empty approved root catalog, and clean workspace contract.
+    // Preflight: verify IMAGE_MANIFEST.json ABI, single qualified G0/G1 root tuple, and clean workspace contract.
     const auto manifest_res = qiv::app::verify_stage_image_manifest(stage_dir);
     REQUIRE(manifest_res.has_value());
-    REQUIRE(qiv::app::builtin_approved_root_catalog().empty());
+    const auto approved_catalog = qiv::app::builtin_approved_root_catalog();
+    REQUIRE(approved_catalog.size() == 1u);
+    REQUIRE(approved_catalog[0].tuple_id == "qivplayer-aosp16-7b8-x86_64-magisk31.1-qivroot0.1.1");
 
     TempDir tmp("qiv_phase7b8_stock_hw");
     {

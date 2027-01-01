@@ -52,4 +52,21 @@ struct LaunchModeInputs {
 // - Bare qivplayer.exe (no instance/kernel/utility flags) -> Manager (new Phase 6G default hub)
 [[nodiscard]] LaunchMode resolve_launch_mode(const LaunchModeInputs& in) noexcept;
 
+struct DeveloperLaunchEligibilityInputs {
+    LaunchMode launch_mode = LaunchMode::Manager;
+    bool headless = false;
+    bool has_userdata_override = false;
+    bool has_kernel_override = false;
+    bool has_initramfs_override = false;
+    bool has_cmdline_override = false;
+    bool has_blk_override = false;
+    bool has_gms_override = false;
+    bool has_explicit_android_dir_override = false;
+};
+
+// Returns true ONLY for normal managed Emulator launches with zero raw CLI overrides
+// and never for headless mode, utility windows, or CLI commands.
+[[nodiscard]] bool is_developer_root_allowed_for_launch(
+    const DeveloperLaunchEligibilityInputs& in) noexcept;
+
 } // namespace qiv::app

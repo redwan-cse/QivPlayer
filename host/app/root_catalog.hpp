@@ -49,7 +49,7 @@ struct ApkZipInspection {
     bool has_x86_64_magisk_elfs = false;
 };
 
-// Official research candidate metadata (status: candidate/unapproved — NOT in builtin_approved_root_catalog()).
+// Pinned Magisk v31.1 metadata matching the qualified G0/G1 tuple in builtin_approved_root_catalog().
 inline constexpr std::string_view kMagiskV311ResearchSha256 =
     "89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7";
 inline constexpr std::string_view kMagiskV311ResearchSignerSha256 =
@@ -57,6 +57,14 @@ inline constexpr std::string_view kMagiskV311ResearchSignerSha256 =
 inline constexpr uint64_t kMagiskV311ResearchBytes = 10679283ULL;
 
 [[nodiscard]] std::span<const RootTupleEntry> builtin_approved_root_catalog() noexcept;
+[[nodiscard]] const RootTupleEntry* find_approved_root_tuple_by_id(
+    std::string_view tuple_id) noexcept;
+[[nodiscard]] const RootTupleEntry* find_approved_root_tuple_for_hashes(
+    std::string_view kernel_sha256,
+    std::string_view system_sha256,
+    std::string_view vendor_sha256,
+    std::string_view ramdisk_sha256,
+    std::string_view userdata_template_sha256) noexcept;
 [[nodiscard]] bool is_allowed_magisk_download_url(std::string_view url) noexcept;
 [[nodiscard]] bool is_allowed_magisk_redirect_url(std::string_view url) noexcept;
 

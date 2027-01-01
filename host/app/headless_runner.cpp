@@ -10,13 +10,47 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cwchar>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace qiv::app {
 
 namespace {
+
+bool is_developer_component(const std::filesystem::path& comp) {
+    std::wstring s = comp.wstring();
+    while (!s.empty() && (s.back() == L' ' || s.back() == L'.')) {
+        s.pop_back();
+    }
+    return _wcsicmp(s.c_str(), L".developer") == 0;
+}
+
+bool path_has_developer_segment(const std::filesystem::path& p) {
+    for (const auto& part : p) {
+        if (is_developer_component(part)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_path_inside_developer_workspace(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return false;
+    }
+    if (path_has_developer_segment(path.lexically_normal())) {
+        return true;
+    }
+    std::error_code ec;
+    const auto resolved = std::filesystem::weakly_canonical(path, ec);
+    if (!ec && path_has_developer_segment(resolved)) {
+        return true;
+    }
+    return false;
+}
 
 std::mutex g_active_vm_mutex;
 std::shared_ptr<qiv::vmm::Vm> g_active_vm;
@@ -44,6 +78,20 @@ int run_headless(const HeadlessOptions& opts) {
     if (opts.kernel_path.empty()) {
         std::fprintf(stderr, "Missing required --kernel <path> for --headless mode\n");
         return 2;
+    }
+    if (is_path_inside_developer_workspace(opts.kernel_path)) {
+        std::fprintf(stderr, "Refusing --kernel path inside managed .developer workspace in --headless mode\n");
+        return 2;
+    }
+    if (!opts.initramfs_path.empty() && is_path_inside_developer_workspace(opts.initramfs_path)) {
+        std::fprintf(stderr, "Refusing --initramfs path inside managed .developer workspace in --headless mode\n");
+        return 2;
+    }
+    for (const auto& d : opts.blk_disks) {
+        if (is_path_inside_developer_workspace(d.path)) {
+            std::fprintf(stderr, "Refusing --blk path inside managed .developer workspace in --headless mode\n");
+            return 2;
+        }
     }
 
     qiv::vmm::VmConfig vm_cfg{};

@@ -38,4 +38,19 @@ LaunchMode resolve_launch_mode(const LaunchModeInputs& in) noexcept {
     return LaunchMode::Manager;
 }
 
+bool is_developer_root_allowed_for_launch(
+    const DeveloperLaunchEligibilityInputs& in) noexcept {
+    if (in.launch_mode != LaunchMode::Emulator) {
+        return false;
+    }
+    return !in.headless &&
+           !in.has_userdata_override &&
+           !in.has_kernel_override &&
+           !in.has_initramfs_override &&
+           !in.has_cmdline_override &&
+           !in.has_blk_override &&
+           !in.has_gms_override &&
+           !in.has_explicit_android_dir_override;
+}
+
 } // namespace qiv::app
