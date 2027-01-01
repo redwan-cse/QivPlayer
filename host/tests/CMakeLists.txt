@@ -58,6 +58,7 @@ add_executable(qiv_host_tests
     test_instance_manager.cpp
     test_private_adb_supervisor.cpp
     test_root_workspace.cpp
+    test_root_catalog.cpp
     test_gms_installer.cpp
     test_map_geo_client.cpp
     test_apk_bundle.cpp

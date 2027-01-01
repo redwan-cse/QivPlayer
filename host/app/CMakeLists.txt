@@ -16,6 +16,7 @@ add_library(qiv_app_core STATIC
     instance_ipc.cpp
     instance_manager.cpp
     private_adb_supervisor.cpp
+    root_catalog.cpp
     root_status_contract.cpp
     root_workspace.cpp
     gms_installer.cpp
