@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Developer-only SELinux policy for opt-in QivRoot provisioning and read-only host status snapshot.
+# Loaded strictly when QIV_DEV_ROOT_APK is provided to tools/build_aosp16.sh.
+
+type qiv_dev_root_provision, domain, coredomain;
+type qiv_dev_root_provision_exec, system_file_type, exec_type, file_type;
+type qivroot_status_file, file_type, data_file_type, core_data_file_type;
+
+init_daemon_domain(qiv_dev_root_provision)
+
+allow qiv_dev_root_provision shell_exec:file rx_file_perms;
+allow qiv_dev_root_provision toolbox_exec:file rx_file_perms;
+allow qiv_dev_root_provision system_file:file { getattr execute_no_trans };
+allow qiv_dev_root_provision system_file:dir search;
+
+binder_use(qiv_dev_root_provision)
+binder_call(qiv_dev_root_provision, system_server)
+binder_call(system_server, qiv_dev_root_provision)
+allow qiv_dev_root_provision { activity_service package_service user_service }:service_manager find;
+allow system_server qiv_dev_root_provision:fd use;
+allow system_server qiv_dev_root_provision:fifo_file { read write getattr };
+
+# /data/misc/qivroot directory created by init, updated atomically by adbd/shell, read-only to apps.
+allow init qivroot_status_file:dir { add_name create getattr open read relabelfrom relabelto remove_name search setattr write };
+allow init qivroot_status_file:file { getattr relabelfrom relabelto setattr };
+allow { adbd shell } qivroot_status_file:dir { add_name create getattr open read remove_name search write };
+allow { adbd shell } qivroot_status_file:file { create getattr open read rename setattr unlink write };
+allow untrusted_app_all qivroot_status_file:dir { getattr search };
+allow untrusted_app_all qivroot_status_file:file { getattr open read };

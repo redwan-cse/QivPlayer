@@ -139,3 +139,56 @@ Breakdown of the `+1,327` added and `5` modified `avtab` rule keys:
 2. **Stock `userdebug` vs `user` permissive baseline:** Document clearly that Stock `userdebug` already marks `su` permissive in compiled policy; `user` release images exclude `su`.
 3. **Magisk Manager first-time setup UX:** Because `post-fs-data` aborts until `/data/adb/magisk/` is populated, Task 8+ developer onboarding must guide users through Magisk Manager's one-time setup prompt + restart before declaring full runtime readiness (modules/`su` on `PATH`).
 4. **Deferred to G3:** `Zygisk`, `Safe Mode`, and translated Digitalis `arm64-v8a` workloads remain `untested`.
+
+---
+
+## 8. G1 Owner-Signed `QivRoot 0.1.1` Developer Image & Live Device Qualification
+
+**Status:** **G1 Device Qualification Executed on `aosp16-7b8-dev`** — Owner-only local signing keystore generated outside Git/CI, opt-in developer image built and verified byte-exact, clean Stock parity verified after incremental rebuild, Ruling PF-1 ramdisk derivation verified byte-identical, `RootDeviceTest` `4/4` passed, and live C++ read-only status delivery passed with `0` SELinux AVCs. **Distribution license:** `PolyForm-Noncommercial-1.0.0`. No secret, keystore, or APK was committed to Git.
+
+### 8.1 Gate B Local Keystore & Public Signed `QivRoot 0.1.1` Identity
+
+- **Keystore boundary:** Dedicated RSA-4096 PKCS12 keystore stored strictly outside Git and CI under `%USERPROFILE%\.qivplayer-keys\qivroot-release.jks` with owner-only NTFS ACLs (`SYSTEM:(F)` + workstation owner `(F)`, inheritance disabled) and CSPRNG password in `%USERPROFILE%\.qivplayer-keys\qivroot-release.pass` (never logged, printed, or passed on command lines).
+- **Companion source immutability:** `J:\DevDrive\QivRoot` remained clean and unmodified at `main` @ `c8a700e9e629ae241be8e16a7593289b3f61611c` (`app-release-unsigned.apk`, `2,313,231` B, SHA-256 `d97937f344e7a80763e689abbee18772480226eae03e8b6e481764249d82cb25`).
+- **Signing scheme:** APK Signature Scheme v2 only (`v1=false`, `v2=true`, `v3=false`, `v4=false`), `CN=QivPlayer QivRoot Release`, `zipalign -c -P 16 4` passed.
+
+| Artifact | Size (bytes) | Public SHA-256 | Notes |
+|---|---:|---|---|
+| `QivRoot-0.1.1-signed.apk` | `2,319,579` | `4a54a95a35d4c3158feaf56d4125b8a5551a013a482c1911ba36d02ad8516576` | Outside Git (`<LAB_DIR>/qivroot/`) |
+| Signer #1 certificate (`v2`) | — | `46e3194ec1843cafa78b27b4b0f35fbb2f3c7afbdee8e5668846c8b909e83be8` | RSA-4096 owner-local release key |
+
+Independent verification via `QivRoot/tools/verify_qivroot.py` (`verify_candidate(..., unsigned=False, trusted_signer=...)` in WSL2 with JDK 17 + Android SDK 36 Build Tools `35.0.0`, read-only) returned `status="signed-for-review"`, `package="com.qivplayer.qivroot"`, `version_name="0.1.1"`, `version_code=2`, `min_sdk=36`, `target_sdk=36`, `permissions=[]`, `target_exported=false`, `launcher_enabled=false`, `alignment={"page_kib": 16, "bytes": 4}`, `source_inputs_sha256="63eb0ca78fe44ab92e27ec00774eb65ce4b86ca188f41ff9c91d12d40a390c9d"`.
+
+### 8.2 Opt-In Developer Image (`aosp16-7b8-dev`) vs Clean Stock Rebuild (`aosp16-7b8-stock`)
+
+`tools/build_aosp16.sh` adds opt-in `QIV_DEV_ROOT_APK` + `QIV_DEV_ROOT_SIGNER_SHA256` staging (module name strictly `QivRoot`, rejected on `shipping` / `*-user` builds, preflight-verified via `verify_qivroot.py`) and unconditional incremental scrubbing of `devroot` outputs and `devroot_board.mk` when unset.
+
+| Image / Stage | `system.erofs.img` SHA-256 | `vendor.erofs.img` SHA-256 | `android-ramdisk.cpio.gz` SHA-256 | EROFS Verification |
+|---|---|---|---|---|
+| `aosp16-7b8-dev` | `5f015f3e0cfdf17ffb7521d064f096884334f5dc0d862b402de486cc0e445a72` | `74891409ca2ac39862e4a5c3299964abf497f7e53d9e3d146874fd9c8e90db7a` | `fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53` | `/product -> /system/product`; `/system/product/app/QivRoot/QivRoot.apk` byte-identical (`cmp` = `0`, `4a54a95a...6576`); `qiv_dev_root_provision.sh`, `init.qivplayer.devroot.rc`, `preinstalled-packages-qivroot.xml`, `system_ext_file_contexts`, and `system_ext_sepolicy.cil` (`44` hits) present |
+| `aosp16-7b8-stock` (rebuilt after dev) | `4b5fc23d89927ac203368dc92b5add6d98caabb4437b817d8bf13d896679cc8e` | `2991f16873efe23059c5c7740df14341dd170363d93cd25a12b1684d7c8edecd` | `fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53` | `STOCK_EROFS_CLEAN=true`: zero `QivRoot`, `devroot`, `magisk`, or `qivroot_status_file`/`qiv_dev_root_provision` files or SELinux entries; `/system/product/app` = `Camera2 Gallery2 ModuleMetadata QivPrebuilt_Chromium webview` |
+
+Clean Stock templates `aosp16-7b8-stock/userdata.clean.ext4.img` (`cddf1e0e6484caf1fe5346355b6794b5aacebb1d9ae162fddc8a0b4e13294ed1`) and `userdata_image_info.txt` (`7c10e6cfa3679c0155a09d7d09de72c58007e7aa5bec72b713cb7b48ca6c4ab9`) remained byte-identical across both builds.
+
+### 8.3 Ruling PF-1 Derived Ramdisk Check on `aosp16-7b8-dev`
+
+`tools/derive_dev_ramdisk.py` re-ran against `aosp16-7b8-dev/android-ramdisk.cpio.gz` (`--preinit-device qiv_blk2`):
+
+- `pristine_ramdisk_sha256`: `fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53` (`1,658,130` B)
+- `derived_ramdisk_sha256`: `71c937dd238946d95cd3178dc7e825bdff9dd928a986ae38e08f611150a57754` (`1,922,274` B, `entry_count=20`, `reproducible=true`)
+- `fstab_qivplayer_sha256`: `d4e706462b7301b18643c794b7913ff840014c7d1ef079c6a2078ddba0755beb` (unchanged)
+
+### 8.4 Live G1 Qualification Results (`aosp16-7b8-dev`, WHPX, Private Loopback ADB)
+
+- **Boot & SELinux posture:** `getenforce=Enforcing`, `/sys/fs/selinux/enforce=1`, `ro.adb.secure=1`.
+- **System-product placement & permissions:** `pm path --user 0 com.qivplayer.qivroot` returned `package:/system/product/app/QivRoot/QivRoot.apk` (regular non-symlink, `2,319,579` B, SHA-256 `4a54a95a...6576`, `flags=[ SYSTEM HAS_CODE ALLOW_CLEAR_USER_DATA ]`, no `UPDATED_SYSTEM_APP`, `0` requested permissions). Direct `am start -n com.qivplayer.qivroot/.RootActivity` was denied (`SecurityException: ... not exported from uid 10048`).
+- **Owner-user-0-only provisioning & clone/secondary isolation:** `qiv_dev_root_provision.sh` (`qiv_dev_root_provision` coredomain) enabled `.Launcher` strictly on user `0` (`enabledComponents: com.qivplayer.qivroot.Launcher`, persisted across cold reboot). Newly created `USER_TYPE_PROFILE_CLONE` (user `10`) reported `installed=false`, empty `pm path`, and `No activity found`; secondary user (`11`) reported empty `pm path` and `No activity found`.
+- **UI states & resilience:**
+  - `Magisk` absent: rendered `QivRoot 0.1.1 · Build 2`, `Runtime unknown`, `Magisk is missing for this user.`, disabled `Open Magisk` button (`enabled=false`), and `Repair on Windows` guidance.
+  - Dark mode (`yes`/`no`), `font_scale=1.6`, rotation (`1` → `0`), and force-stop/relaunch (`pid 1744` → `2244`): zero crashes (`logcat -d -b crash` empty).
+  - Genuine `Magisk-v31.1.apk` installed: rendered `Verified Magisk 31.1 (31100) · com.topjohnwu.magisk`, kept `Runtime unknown` (no overclaim from manager presence), and enabled `Open Magisk` (`enabled=true`, bounds `[800,567][1120,679]`). Tapping `Open Magisk` (`960,623`) started a new task (`t12`) surfacing Android 16's `com.android.permissioncontroller/.permission.ui.GrantPermissionsActivity` notification prompt on first launch of `com.topjohnwu.magisk`. (A negative wrong-signer `com.topjohnwu.magisk` APK swap was not performed in this run; signer pins remained unmodified.)
+- **Instrumentation (`RootDeviceTest`):** Installed `app-debug.apk` and `app-debug-androidTest.apk` into the disposable G1 guest and ran `am instrument -w com.qivplayer.qivroot.debug.test/androidx.test.runner.AndroidJUnitRunner` → **`OK (4 tests)`** (`0.037 s`).
+- **Live C++ read-only status snapshot delivery:** Invoked compiled `qiv::app::read_guest_monotonic_ms()` + `qiv::app::publish_readonly_status_snapshot()` over `PrivateAdbSupervisor` (`uptime_ms=88660`), atomically committing a `541`-byte schema-v1 JSON snapshot to `/data/misc/qivroot/status.json` (`0644`, `u:object_r:qivroot_status_file:s0`) inside `/data/misc/qivroot` (`0755 shell:system`, `u:object_r:qivroot_status_file:s0`). Verified via `run-as com.qivplayer.qivroot.debug` (`u:r:runas_app:s0`, member of `untrusted_app_all` in `plat_sepolicy.cil`): read succeeded (`rc=0`, exact `541` B payload), while append/write (`rc=1`), unlink (`rc=1`), and sibling creation (`rc=1`) all failed with `Permission denied`.
+- **SELinux & crash audit:** `dmesg` on both initial qualification and cold-reboot tap run reported `permissive=0`, `qiv_avcs=0`, `magisk_avcs=0`, `devroot_avcs=0`, and empty `logcat -d -b crash`.
+
+**Open notes:** Live G1 tested `QivRoot 0.1.1` on `aosp16-7b8-dev` with `Magisk-v31.1.apk` installed; combined runtime status UI rendering inside `QivRoot` (reading `/data/misc/qivroot/status.json`) and wrong-signer APK negative testing remain for subsequent G2/G3 work. `builtin_approved_root_catalog()` remains empty.

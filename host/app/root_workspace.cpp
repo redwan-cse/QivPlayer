@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/root_workspace.hpp"
+#include "app/private_adb_supervisor.hpp"
 
 #include <Windows.h>
+#include <bcrypt.h>
 #include <winioctl.h>
 
 #include <algorithm>
@@ -9,6 +11,7 @@
 #include <atomic>
 #include <charconv>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace qiv::app {
@@ -1675,6 +1678,316 @@ std::expected<void, RootWorkspaceError> RootWorkspaceStore::remove_developer_wor
         return std::unexpected(make_err(
             RootErrorCode::Incompatible,
             "failed removing developer workspace directory"));
+    }
+    return {};
+}
+
+namespace {
+
+constexpr std::string_view kLoopbackPrefix = "127.0.0.1:";
+constexpr uint32_t kStatusAdbTimeoutMs = 15000u;
+constexpr size_t kStatusAdbMaxOutputBytes = 16384u;
+constexpr size_t kUptimeAdbMaxOutputBytes = 4096u;
+constexpr std::wstring_view kGuestStatusTmpPath = L"/data/misc/qivroot/status.json.tmp";
+constexpr std::wstring_view kGuestStatusCommitCmd =
+    L"chmod 0644 /data/misc/qivroot/status.json.tmp && "
+    L"mv -f /data/misc/qivroot/status.json.tmp /data/misc/qivroot/status.json";
+constexpr std::wstring_view kGuestStatusCleanupCmd =
+    L"rm -f /data/misc/qivroot/status.json.tmp";
+
+std::expected<uint16_t, RootWorkspaceError> parse_strict_loopback_serial(std::string_view serial) {
+    if (!serial.starts_with(kLoopbackPrefix)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "ADB serial must be strictly loopback 127.0.0.1:<port>"));
+    }
+    const std::string_view port_sv = serial.substr(kLoopbackPrefix.size());
+    if (port_sv.empty() || port_sv.size() > 5u || port_sv[0] == '0') {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "ADB loopback port is empty, has leading zero, or exceeds 5 digits"));
+    }
+    uint32_t port_val = 0u;
+    for (const char ch : port_sv) {
+        if (ch < '0' || ch > '9') {
+            return std::unexpected(make_err(
+                RootErrorCode::Incompatible,
+                "ADB loopback port contains non-digit character"));
+        }
+        port_val = port_val * 10u + static_cast<uint32_t>(ch - '0');
+    }
+    if (port_val == 0u || port_val > std::numeric_limits<uint16_t>::max()) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "ADB loopback port is out of valid TCP range"));
+    }
+    return static_cast<uint16_t>(port_val);
+}
+
+struct ScopedTempStatusFile {
+    std::filesystem::path path;
+
+    ScopedTempStatusFile() = default;
+    ~ScopedTempStatusFile() {
+        reset();
+    }
+
+    ScopedTempStatusFile(const ScopedTempStatusFile&) = delete;
+    ScopedTempStatusFile& operator=(const ScopedTempStatusFile&) = delete;
+
+    ScopedTempStatusFile(ScopedTempStatusFile&& other) noexcept
+        : path(std::move(other.path)) {
+        other.path.clear();
+    }
+    ScopedTempStatusFile& operator=(ScopedTempStatusFile&& other) noexcept {
+        if (this != &other) {
+            reset();
+            path = std::move(other.path);
+            other.path.clear();
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            path.clear();
+        }
+    }
+};
+
+std::expected<ScopedTempStatusFile, RootWorkspaceError> write_temp_status_file(
+    std::string_view payload) {
+    std::error_code ec;
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path(ec);
+    if (ec || tmp_dir.empty()) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "failed resolving temporary directory for status snapshot"));
+    }
+    uint64_t nonce = 0u;
+    const NTSTATUS status = BCryptGenRandom(
+        nullptr,
+        reinterpret_cast<PUCHAR>(&nonce),
+        static_cast<ULONG>(sizeof(nonce)),
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (!BCRYPT_SUCCESS(status)) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "failed generating random nonce for temporary status file"));
+    }
+    static constexpr wchar_t kHexDigits[] = L"0123456789abcdef";
+    std::wstring hex_nonce(16u, L'0');
+    for (int i = 15; i >= 0; --i) {
+        hex_nonce[static_cast<size_t>(i)] = kHexDigits[nonce & 0xFu];
+        nonce >>= 4u;
+    }
+
+    ScopedTempStatusFile tmp;
+    tmp.path = tmp_dir / (L"qivroot_status_" + std::to_wstring(GetCurrentProcessId()) +
+                          L"_" + hex_nonce + L".json");
+    UniqueHandle h(CreateFileW(
+        tmp.path.c_str(),
+        GENERIC_WRITE,
+        0u,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
+        nullptr));
+    if (!h.valid()) {
+        tmp.path.clear();
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "failed creating temporary status snapshot file"));
+    }
+    size_t offset = 0u;
+    while (offset < payload.size()) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(payload.size() - offset, 65536u));
+        DWORD written = 0u;
+        if (WriteFile(h.value, payload.data() + offset, chunk, &written, nullptr) == FALSE ||
+            written != chunk) {
+            return std::unexpected(make_err(
+                RootErrorCode::Incompatible,
+                "failed writing temporary status snapshot file"));
+        }
+        offset += written;
+    }
+    if (FlushFileBuffers(h.value) == FALSE) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "failed flushing temporary status snapshot file"));
+    }
+    h.reset();
+    return tmp;
+}
+
+} // namespace
+
+std::expected<uint64_t, std::string> parse_guest_uptime_ms(
+    std::string_view uptime_text) noexcept {
+    size_t pos = 0u;
+    while (pos < uptime_text.size() && (uptime_text[pos] == ' ' || uptime_text[pos] == '\t')) {
+        ++pos;
+    }
+    if (pos >= uptime_text.size()) {
+        return std::unexpected(std::string("empty uptime"));
+    }
+
+    uint64_t seconds = 0u;
+    size_t int_digits = 0u;
+    while (pos < uptime_text.size()) {
+        const char ch = uptime_text[pos];
+        if (ch < '0' || ch > '9') {
+            break;
+        }
+        const uint64_t digit = static_cast<uint64_t>(ch - '0');
+        if (seconds > (std::numeric_limits<uint64_t>::max() - digit) / 10u) {
+            return std::unexpected(std::string("overflow"));
+        }
+        seconds = seconds * 10u + digit;
+        ++int_digits;
+        ++pos;
+    }
+    if (int_digits == 0u) {
+        return std::unexpected(std::string("bad uptime"));
+    }
+
+    uint64_t frac_ms = 0u;
+    if (pos < uptime_text.size() && uptime_text[pos] == '.') {
+        ++pos;
+        size_t frac_digits = 0u;
+        uint64_t scale = 100u;
+        while (pos < uptime_text.size()) {
+            const char ch = uptime_text[pos];
+            if (ch < '0' || ch > '9') {
+                break;
+            }
+            if (scale > 0u) {
+                frac_ms += static_cast<uint64_t>(ch - '0') * scale;
+                scale /= 10u;
+            }
+            ++frac_digits;
+            ++pos;
+        }
+        if (frac_digits == 0u) {
+            return std::unexpected(std::string("bad uptime"));
+        }
+    }
+
+    if (pos < uptime_text.size()) {
+        const char sep = uptime_text[pos];
+        if (sep != ' ' && sep != '\t' && sep != '\r' && sep != '\n') {
+            return std::unexpected(std::string("bad uptime"));
+        }
+    }
+
+    if (seconds > std::numeric_limits<uint64_t>::max() / 1000u) {
+        return std::unexpected(std::string("overflow"));
+    }
+    const uint64_t sec_ms = seconds * 1000u;
+    if (frac_ms > std::numeric_limits<uint64_t>::max() - sec_ms) {
+        return std::unexpected(std::string("overflow"));
+    }
+    return sec_ms + frac_ms;
+}
+
+std::expected<std::string, RootWorkspaceError> build_readonly_status_push_payload(
+    const RootStatusSnapshot& snapshot,
+    std::string_view serial) {
+    if (auto port = parse_strict_loopback_serial(serial); !port.has_value()) {
+        return std::unexpected(port.error());
+    }
+    if (auto valid = validate_root_status_snapshot(snapshot); !valid.has_value()) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, valid.error()));
+    }
+    auto json = serialize_root_status_json(snapshot);
+    if (!json.has_value()) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, json.error()));
+    }
+    if (json->size() > kMaxRootStatusJsonBytes) {
+        return std::unexpected(make_err(
+            RootErrorCode::Incompatible,
+            "status snapshot payload exceeds 4096-byte limit"));
+    }
+    return *json;
+}
+
+std::expected<uint64_t, std::string> read_guest_monotonic_ms(
+    const PrivateAdbSupervisor& adb,
+    std::string_view serial) {
+    auto port = parse_strict_loopback_serial(serial);
+    if (!port.has_value()) {
+        return std::unexpected(port.error().message);
+    }
+    static constexpr std::array<std::wstring_view, 3> kArgs = {
+        L"shell", L"cat", L"/proc/uptime",
+    };
+    auto res = adb.run_for_device(*port, kArgs, kStatusAdbTimeoutMs, kUptimeAdbMaxOutputBytes);
+    if (!res.has_value()) {
+        return std::unexpected("failed executing guest uptime read: " + res.error());
+    }
+    if (res->timed_out) {
+        return std::unexpected("timed out reading guest /proc/uptime");
+    }
+    if (res->exit_code != 0) {
+        return std::unexpected("guest /proc/uptime returned non-zero exit code");
+    }
+    return parse_guest_uptime_ms(res->stdout_text);
+}
+
+std::expected<void, RootWorkspaceError> publish_readonly_status_snapshot(
+    const PrivateAdbSupervisor& adb,
+    std::string_view serial,
+    const RootStatusSnapshot& snapshot) {
+    auto port = parse_strict_loopback_serial(serial);
+    if (!port.has_value()) {
+        return std::unexpected(port.error());
+    }
+    auto payload = build_readonly_status_push_payload(snapshot, serial);
+    if (!payload.has_value()) {
+        return std::unexpected(payload.error());
+    }
+    auto tmp_file = write_temp_status_file(*payload);
+    if (!tmp_file.has_value()) {
+        return std::unexpected(tmp_file.error());
+    }
+
+    const std::wstring local_path_w = tmp_file->path.wstring();
+    const std::array<std::wstring_view, 3> push_args = {
+        L"push", local_path_w, kGuestStatusTmpPath,
+    };
+    auto push_res = adb.run_for_device(*port, push_args, kStatusAdbTimeoutMs, kStatusAdbMaxOutputBytes);
+    if (!push_res.has_value() || push_res->timed_out || push_res->exit_code != 0) {
+        static constexpr std::array<std::wstring_view, 2> kCleanupArgs = {
+            L"shell", kGuestStatusCleanupCmd,
+        };
+        auto cleanup_res = adb.run_for_device(*port, kCleanupArgs, kStatusAdbTimeoutMs, kStatusAdbMaxOutputBytes);
+        std::string msg = push_res.has_value()
+                              ? "adb push of status snapshot failed or timed out"
+                              : ("adb push transport error: " + push_res.error());
+        if (!cleanup_res.has_value() || cleanup_res->timed_out || cleanup_res->exit_code != 0) {
+            msg += "; guest tmp cleanup failed";
+        }
+        return std::unexpected(make_err(RootErrorCode::RuntimeUnavailable, std::move(msg)));
+    }
+
+    static constexpr std::array<std::wstring_view, 2> kCommitArgs = {
+        L"shell", kGuestStatusCommitCmd,
+    };
+    auto commit_res = adb.run_for_device(*port, kCommitArgs, kStatusAdbTimeoutMs, kStatusAdbMaxOutputBytes);
+    if (!commit_res.has_value() || commit_res->timed_out || commit_res->exit_code != 0) {
+        static constexpr std::array<std::wstring_view, 2> kCleanupArgs = {
+            L"shell", kGuestStatusCleanupCmd,
+        };
+        auto cleanup_res = adb.run_for_device(*port, kCleanupArgs, kStatusAdbTimeoutMs, kStatusAdbMaxOutputBytes);
+        std::string msg = commit_res.has_value()
+                              ? "atomic guest commit of status snapshot failed or timed out"
+                              : ("adb commit transport error: " + commit_res.error());
+        if (!cleanup_res.has_value() || cleanup_res->timed_out || cleanup_res->exit_code != 0) {
+            msg += "; guest tmp cleanup failed";
+        }
+        return std::unexpected(make_err(RootErrorCode::RuntimeUnavailable, std::move(msg)));
     }
     return {};
 }

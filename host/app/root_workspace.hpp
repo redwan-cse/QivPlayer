@@ -14,6 +14,8 @@
 
 namespace qiv::app {
 
+class PrivateAdbSupervisor;
+
 enum class RootFaultPoint : uint8_t {
     None = 0,
     BeforePointerReplace = 1,
@@ -130,5 +132,21 @@ private:
     std::filesystem::path developer_root_;
     mutable std::mutex op_mu_;
 };
+
+[[nodiscard]] std::expected<uint64_t, std::string> parse_guest_uptime_ms(
+    std::string_view uptime_text) noexcept;
+
+[[nodiscard]] std::expected<std::string, RootWorkspaceError> build_readonly_status_push_payload(
+    const RootStatusSnapshot& snapshot,
+    std::string_view serial);
+
+[[nodiscard]] std::expected<uint64_t, std::string> read_guest_monotonic_ms(
+    const PrivateAdbSupervisor& adb,
+    std::string_view serial);
+
+[[nodiscard]] std::expected<void, RootWorkspaceError> publish_readonly_status_snapshot(
+    const PrivateAdbSupervisor& adb,
+    std::string_view serial,
+    const RootStatusSnapshot& snapshot);
 
 } // namespace qiv::app

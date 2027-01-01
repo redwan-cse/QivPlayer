@@ -1416,3 +1416,109 @@ TEST_CASE("InstanceLock binds to instance id and UUID and RootWorkspaceStore rej
     CHECK(moved_a.instance_id().empty());
     CHECK(moved_a.instance_uuid().empty());
 }
+
+TEST_CASE("parse_guest_uptime_ms parses /proc/uptime cleanly and rejects malformed output",
+          "[root_workspace][phase7b8]") {
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("123.45 456.78\n");
+        REQUIRE(r.has_value());
+        CHECK(*r == 123450u);
+    }
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("0.00 0.00");
+        REQUIRE(r.has_value());
+        CHECK(*r == 0u);
+    }
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("123.4 0");
+        REQUIRE(r.has_value());
+        CHECK(*r == 123400u);
+    }
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("123.456 0");
+        REQUIRE(r.has_value());
+        CHECK(*r == 123456u);
+    }
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("42 99");
+        REQUIRE(r.has_value());
+        CHECK(*r == 42000u);
+    }
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("12.34567 0.00\n");
+        REQUIRE(r.has_value());
+        CHECK(*r == 12345u);
+    }
+    // Reject malformed inputs and overflow (> UINT64_MAX / 1000).
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("   \n").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("-1.00 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("+1.00 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("abc 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("12. 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms(".50 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("12.3a 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("18446744073709552.00 0.00").has_value());
+    CHECK_FALSE(qiv::app::parse_guest_uptime_ms("18446744073709551.616 0.00").has_value());
+    {
+        auto r = qiv::app::parse_guest_uptime_ms("18446744073709551.615 0.00");
+        REQUIRE(r.has_value());
+        CHECK(*r == UINT64_MAX);
+    }
+}
+
+TEST_CASE("build_readonly_status_push_payload enforces 4096 B schema v1 cap and strict loopback serial",
+          "[root_workspace][phase7b8]") {
+    const auto base = make_valid_active_snapshot();
+    const auto expected_json = qiv::app::serialize_root_status_json(base);
+    REQUIRE(expected_json.has_value());
+
+    {
+        auto res = qiv::app::build_readonly_status_push_payload(base, "127.0.0.1:5555");
+        REQUIRE(res.has_value());
+        CHECK(*res == *expected_json);
+        CHECK(res->size() <= qiv::app::kMaxRootStatusJsonBytes);
+    }
+
+    // Invalid snapshot rejected.
+    {
+        auto bad = base;
+        bad.magisk_version = std::nullopt;
+        auto res = qiv::app::build_readonly_status_push_payload(bad, "127.0.0.1:5555");
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == qiv::app::RootErrorCode::Incompatible);
+    }
+
+    // Oversized (> 4096 B) payload rejected.
+    {
+        auto huge = base;
+        huge.build_id.assign(qiv::app::kMaxRootStatusJsonBytes + 32u, 'a');
+        auto res = qiv::app::build_readonly_status_push_payload(huge, "127.0.0.1:5555");
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == qiv::app::RootErrorCode::Incompatible);
+    }
+
+    // Non-loopback and shell-metacharacter serials rejected.
+    for (std::string_view bad_serial : {
+             std::string_view{""},
+             std::string_view{"0.0.0.0:5555"},
+             std::string_view{"192.168.1.10:5555"},
+             std::string_view{"localhost:5555"},
+             std::string_view{"[::1]:5555"},
+             std::string_view{"127.0.0.1:0"},
+             std::string_view{"127.0.0.1:65536"},
+             std::string_view{"127.0.0.1:05555"},
+             std::string_view{"127.0.0.1:"},
+             std::string_view{"127.0.0.1:5555;id"},
+             std::string_view{"127.0.0.1:5555$(id)"},
+             std::string_view{"127.0.0.1:5555\nid"},
+             std::string_view{"127.0.0.1:5555 "},
+             std::string_view{" 127.0.0.1:5555"},
+             std::string_view{"emulator-5554"},
+         }) {
+        INFO("bad_serial=" << bad_serial);
+        auto res = qiv::app::build_readonly_status_push_payload(base, bad_serial);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == qiv::app::RootErrorCode::Incompatible);
+    }
+}

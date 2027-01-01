@@ -44,6 +44,7 @@ DEVICE_MANIFEST_FILE := device/qiv/qivplayer/manifest_qiv.xml
 BOARD_VENDOR_SEPOLICY_DIRS += device/qiv/qivplayer/sepolicy
 SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += device/qiv/qivplayer/sepolicy_system_ext/private
 BOARD_SEPOLICY_VERS := 202504
+-include device/qiv/qivplayer/prebuilt_apps/devroot_board.mk
 
 # Virtual Wi-Fi (cfg80211 + virt_wifi wlan0 via standard nl80211 wpa_supplicant & libwifi-hal-emu).
 BOARD_WLAN_DEVICE                := emulator
