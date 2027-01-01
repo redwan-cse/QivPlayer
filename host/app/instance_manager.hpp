@@ -146,6 +146,12 @@ void sanitize_gnss_config(InstanceConfig& cfg);
 // Generates a random lowercase RFC 4122 UUIDv4 using BCryptGenRandom.
 [[nodiscard]] std::string generate_instance_uuid();
 
+// Returns true when Win32 GetFileAttributesW results imply a developer workspace directory
+// or reparse point is present, failing closed on any error other than explicit non-existence.
+[[nodiscard]] bool win32_attr_implies_workspace_present(
+    DWORD attrs,
+    DWORD last_error) noexcept;
+
 // Generates realistic persisted home-router SSID (e.g. "Tenda_092f08c1f0ea", "TP-Link_5G_a4f2c1").
 [[nodiscard]] std::string generate_realistic_router_ssid();
 

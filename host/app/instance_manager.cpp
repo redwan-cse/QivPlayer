@@ -1040,6 +1040,13 @@ std::string generate_instance_uuid() {
     return out;
 }
 
+bool win32_attr_implies_workspace_present(DWORD attrs, DWORD last_error) noexcept {
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return last_error != ERROR_FILE_NOT_FOUND && last_error != ERROR_PATH_NOT_FOUND;
+    }
+    return (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u;
+}
+
 std::string generate_realistic_router_ssid() {
     static constexpr std::array<std::string_view, 6> kPrefixes = {
         "TP-Link_", "TP-Link_5G_", "Tenda_", "ASUS_5G_", "NETGEAR_", "Linksys_"
@@ -1521,12 +1528,10 @@ bool InstanceManager::has_developer_workspace(std::string_view instance_uuid) co
             return false;
         }
         const DWORD attrs = GetFileAttributesW(dir.c_str());
-        if (attrs == INVALID_FILE_ATTRIBUTES) {
-            return GetLastError() == ERROR_ACCESS_DENIED;
-        }
-        return (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u;
+        const DWORD err = (attrs == INVALID_FILE_ATTRIBUTES) ? GetLastError() : ERROR_SUCCESS;
+        return win32_attr_implies_workspace_present(attrs, err);
     } catch (...) {
-        return false;
+        return true;
     }
 }
 

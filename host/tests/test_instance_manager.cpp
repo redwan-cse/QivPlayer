@@ -1284,3 +1284,26 @@ TEST_CASE("load_stock_instance_strict never recreates missing stock userdata", "
     REQUIRE_FALSE(no_cfg_strict.has_value());
     CHECK(no_cfg_strict.error().find("stockMissing") != std::string::npos);
 }
+
+TEST_CASE("has_developer_workspace fails closed on non-not-found Win32 errors", "[instance_manager][phase7b8]") {
+    using qiv::app::win32_attr_implies_workspace_present;
+
+    REQUIRE_FALSE(win32_attr_implies_workspace_present(INVALID_FILE_ATTRIBUTES, ERROR_FILE_NOT_FOUND));
+    REQUIRE_FALSE(win32_attr_implies_workspace_present(INVALID_FILE_ATTRIBUTES, ERROR_PATH_NOT_FOUND));
+
+    REQUIRE(win32_attr_implies_workspace_present(INVALID_FILE_ATTRIBUTES, ERROR_ACCESS_DENIED));
+    REQUIRE(win32_attr_implies_workspace_present(INVALID_FILE_ATTRIBUTES, ERROR_SHARING_VIOLATION));
+    REQUIRE(win32_attr_implies_workspace_present(INVALID_FILE_ATTRIBUTES, ERROR_LOCK_VIOLATION));
+    REQUIRE(win32_attr_implies_workspace_present(INVALID_FILE_ATTRIBUTES, ERROR_CANT_ACCESS_FILE));
+    REQUIRE(win32_attr_implies_workspace_present(INVALID_FILE_ATTRIBUTES, ERROR_IO_DEVICE));
+
+    REQUIRE(win32_attr_implies_workspace_present(FILE_ATTRIBUTE_DIRECTORY, ERROR_SUCCESS));
+    REQUIRE(win32_attr_implies_workspace_present(FILE_ATTRIBUTE_REPARSE_POINT, ERROR_SUCCESS));
+    REQUIRE_FALSE(win32_attr_implies_workspace_present(FILE_ATTRIBUTE_NORMAL, ERROR_SUCCESS));
+
+    TempDir tmp("qiv_inst_ws_fail_closed");
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    REQUIRE_FALSE(mgr.has_developer_workspace(""));
+    REQUIRE_FALSE(mgr.has_developer_workspace("../escape"));
+    REQUIRE_FALSE(mgr.has_developer_workspace("550e8400-e29b-41d4-a716-446655440000"));
+}
