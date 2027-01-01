@@ -599,7 +599,7 @@ TEST_CASE("DiskHandle safely ignores null and INVALID_HANDLE_VALUE and moves cle
     REQUIRE(GetLastError() == ERROR_INVALID_HANDLE);
 }
 
-TEST_CASE("QivBlkDevice::adopt preserves discard flag and rejects invalid handle or double attach", "[qiv_blk][phase7b8]") {
+TEST_CASE("QivBlkDevice::adopt preserves discard flag and rejects invalid handle", "[qiv_blk][phase7b8]") {
     using qiv::devices::DiskHandle;
     using qiv::devices::QivBlkDevice;
 
@@ -631,21 +631,6 @@ TEST_CASE("QivBlkDevice::adopt preserves discard flag and rejects invalid handle
         REQUIRE(rw_dev->capacity_sectors() == (1ULL << 20) / QIV_BLK_SECTOR_SIZE);
         REQUIRE_FALSE(rw_dev->read_only());
         REQUIRE(rw_dev->discard_enabled());
-
-        auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
-        REQUIRE(part_res.has_value());
-        auto part = std::move(*part_res);
-        auto slabs_res = qiv::vmm::SlabAllocator::create(part, 64ULL << 20);
-        REQUIRE(slabs_res.has_value());
-        auto slabs = std::move(*slabs_res);
-        REQUIRE(slabs.commit_initial_ram(64ULL << 20).has_value());
-        qiv::vmm::VirtualIoApic ioapic([](uint32_t, uint32_t, bool, bool) {});
-        auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
-        REQUIRE(bus_res.has_value());
-        auto qbus = std::move(*bus_res);
-
-        REQUIRE(rw_dev->attach(qbus, slabs).has_value());
-        REQUIRE_FALSE(rw_dev->attach(qbus, slabs).has_value());
     }
 
     {
@@ -667,6 +652,48 @@ TEST_CASE("QivBlkDevice::adopt preserves discard flag and rejects invalid handle
         REQUIRE(ro_dev->read_only());
         REQUIRE_FALSE(ro_dev->discard_enabled());
     }
+}
+
+TEST_CASE("QivBlkDevice::adopt attaches to QivBus and rejects double attach", "[qiv_blk][hw][phase7b8]") {
+    using qiv::devices::DiskHandle;
+    using qiv::devices::QivBlkDevice;
+
+    const auto disk_path = create_temp_disk_file("qiv_test_blk_adopt_attach.img", 1ULL << 20);
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{disk_path};
+
+    DiskHandle rw_h(CreateFileW(
+        disk_path.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+        nullptr));
+    REQUIRE(rw_h.valid());
+
+    auto rw_res = QivBlkDevice::adopt(std::move(rw_h), false);
+    INFO((rw_res.has_value() ? std::string("OK") : rw_res.error()));
+    REQUIRE(rw_res.has_value());
+    auto rw_dev = std::move(*rw_res);
+    REQUIRE(rw_dev->discard_enabled());
+
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+    auto slabs_res = qiv::vmm::SlabAllocator::create(part, 64ULL << 20);
+    REQUIRE(slabs_res.has_value());
+    auto slabs = std::move(*slabs_res);
+    REQUIRE(slabs.commit_initial_ram(64ULL << 20).has_value());
+    qiv::vmm::VirtualIoApic ioapic([](uint32_t, uint32_t, bool, bool) {});
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    REQUIRE(rw_dev->attach(qbus, slabs).has_value());
+    REQUIRE_FALSE(rw_dev->attach(qbus, slabs).has_value());
 }
 
 TEST_CASE("DeviceSet::attach_verified rejects mixed or null disks and attaches verified disks", "[qiv_blk][hw][phase7b8]") {
