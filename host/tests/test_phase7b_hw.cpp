@@ -5633,7 +5633,17 @@ TEST_CASE(
     const auto kcfg_res = adb_shell(L"zcat /proc/config.gz", 15000u);
     REQUIRE(kcfg_res.has_value());
     REQUIRE(kcfg_res->exit_code == 0);
-    const std::string& kcfg = kcfg_res->stdout_text;
+    std::string kcfg;
+    kcfg.reserve(kcfg_res->stdout_text.size() + 2u);
+    kcfg.push_back('\n');
+    for (const char ch : kcfg_res->stdout_text) {
+        if (ch != '\r') {
+            kcfg.push_back(ch);
+        }
+    }
+    kcfg.push_back('\n');
+    INFO("kcfg_bytes=" << kcfg.size());
+    REQUIRE(kcfg.size() > 1024u);
     REQUIRE(kcfg.find("\nCONFIG_SECURITY_SELINUX=y\n") != std::string::npos);
     REQUIRE(kcfg.find("\nCONFIG_RANDOMIZE_BASE=y\n") != std::string::npos);
     REQUIRE(kcfg.find("\nCONFIG_QIV_CAMERA=y\n") != std::string::npos);

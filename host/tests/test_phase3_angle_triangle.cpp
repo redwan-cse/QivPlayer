@@ -128,10 +128,14 @@ TEST_CASE("Phase 3 Gate: Guest Linux gles_triangle renders >=120 FPS spinning ES
     auto compositor = std::move(*comp_res);
 
     qiv::gfx::FramePresenter presenter;
-    auto angle_res = qiv::gfx::AngleBackend::create(swapchain.device(), &presenter);
+    auto angle_res = qiv::gfx::AngleBackend::create(
+        swapchain.device(), &presenter, {}, {},
+        qiv::gfx::ShaderDiskCache::kDefaultMaxBytes, {}, {},
+        qiv::gfx::AngleSubBackend::D3D11);
     INFO((angle_res.has_value() ? std::string("OK") : angle_res.error()));
     REQUIRE(angle_res.has_value());
     auto angle = std::move(*angle_res);
+    INFO("gl_renderer=" << angle->gl_renderer_string());
     REQUIRE(angle->gl_renderer_string().find("Direct3D11") != std::string::npos);
 
     std::mutex serial_mu;
