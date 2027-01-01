@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 # Phase 7B.7 Audit Report: Flagship 64-Bit App/Game Compatibility, Upright Orientation & 120+ Hz VSync, AIDL Camera & QR/Video Injection, Split-APK Bundles, Voice `AudioEffect`, Map Picker & Developer Options
 
-**Date:** 2026-12-31
-**Branch:** `feat/phase-7b7-compat-camera-location` (base `38392f0`, candidate AOSP build bound to `30e1ba2`)
-**Candidate Stage:** `J:\DevDrive\qiv-deps\stage\aosp16-7b7` (`repo_dirty=false`)
+**Date:** 2026-12-31 (Merged into `main` @ `30635c6` via PR `#50` and promoted to live `aosp16` on 2027-01-01)
+**Branch:** `feat/phase-7b7-compat-camera-location` → merged `main` (`30635c6`; candidate AOSP build bound to `30e1ba2`)
+**Candidate Stage:** `J:\DevDrive\qiv-deps\stage\aosp16-7b7` (`repo_dirty=false`) → promoted to live `J:\DevDrive\qiv-deps\stage\aosp16`
 
 ---
 
@@ -79,6 +79,10 @@
 
 ### Widevine DRM Policy (`S3.6` Legal Boundary)
 - Proprietary Widevine binaries (`libwvdrmengine.so` / `android.hardware.drm@1.4-service.widevine`) are **not** committed to Git and **not** bundled into base `system.erofs.img` or `vendor.erofs.img`. AOSP ClearKey DRM remains present for standard non-proprietary media playback.
+
+### Phase 7B.8 (`QivRoot` Companion Integration) Entry Handoff
+- With `7B.0`–`7B.7` merged at `main` `30635c6`, promoted to live `aosp16`, and Settings Tab #10 (`Developer options`) carrying the reserved `Root access` card slot (`Stock — Unrooted`), all preceding QivPlayer prerequisites for **Phase 7B.8** are complete.
+- Companion repository `..\QivRoot\` has reached verified standalone offline baseline **`QivRoot 0.1.1`** (`c8a700e`, `T0`–`T7` offline complete; **`G0` live boot and `G1` device qualification remain UNTESTED**). Phase 7B.8 execution remains gated on clean NVMe candidate provenance, unified private loopback ADB supervision (`FOLLOW-UPS.md` `#20`, `#25`), guarded host requalification, and explicit owner approval gates; see [7B8-QIVROOT-WORKSTREAM.md](7B8-QIVROOT-WORKSTREAM.md).
 
 ### Phase 7B.9 (`D8` Owner-Signed `user` / `release-keys`) Handoff
 | Flagship App | Status on `dev` (`userdebug`/`test-keys`) | Expected Resolution in **7B.9 (`D8` Signed `user`)** |
