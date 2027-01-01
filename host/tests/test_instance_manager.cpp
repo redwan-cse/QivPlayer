@@ -1121,3 +1121,166 @@ TEST_CASE("Phase 7B.7 Developer options: adb_enabled persistence, boot-only diff
         CHECK(src.find("0.0.0.0") == std::string::npos);
     }
 }
+
+TEST_CASE("InstanceManager assigns persistent UUIDv4 and regenerates on clone", "[instance_manager][phase7b8]") {
+    using qiv::app::generate_instance_uuid;
+    using qiv::app::is_valid_instance_uuid;
+
+    REQUIRE(is_valid_instance_uuid("550e8400-e29b-41d4-8716-446655440000"));
+    REQUIRE(is_valid_instance_uuid("550e8400-e29b-41d4-9716-446655440000"));
+    REQUIRE(is_valid_instance_uuid("550e8400-e29b-41d4-a716-446655440000"));
+    REQUIRE(is_valid_instance_uuid("550e8400-e29b-41d4-b716-446655440000"));
+
+    // Reject uppercase, wrong version digit, wrong variant nibble, traversal, and bad lengths.
+    REQUIRE_FALSE(is_valid_instance_uuid("550E8400-E29B-41D4-A716-446655440000"));
+    REQUIRE_FALSE(is_valid_instance_uuid("550e8400-e29b-41d4-A716-446655440000"));
+    REQUIRE_FALSE(is_valid_instance_uuid("550e8400-e29b-31d4-a716-446655440000"));
+    REQUIRE_FALSE(is_valid_instance_uuid("550e8400-e29b-51d4-a716-446655440000"));
+    REQUIRE_FALSE(is_valid_instance_uuid("550e8400-e29b-41d4-0716-446655440000"));
+    REQUIRE_FALSE(is_valid_instance_uuid("550e8400-e29b-41d4-c716-446655440000"));
+    REQUIRE_FALSE(is_valid_instance_uuid("550e8400-e29b-41d4-f716-446655440000"));
+    REQUIRE_FALSE(is_valid_instance_uuid("../550e8400-e29b-41d4-a716-446655440000"));
+    REQUIRE_FALSE(is_valid_instance_uuid(".."));
+    REQUIRE_FALSE(is_valid_instance_uuid(""));
+    REQUIRE_FALSE(is_valid_instance_uuid("550e8400-e29b-41d4-a716-44665544000"));
+    REQUIRE_FALSE(is_valid_instance_uuid("550e8400-e29b-41d4-a716-4466554400000"));
+    REQUIRE_FALSE(is_valid_instance_uuid("550e8400_e29b-41d4-a716-446655440000"));
+    REQUIRE_FALSE(is_valid_instance_uuid("550g8400-e29b-41d4-a716-446655440000"));
+
+    const std::string g1 = generate_instance_uuid();
+    const std::string g2 = generate_instance_uuid();
+    REQUIRE(is_valid_instance_uuid(g1));
+    REQUIRE(is_valid_instance_uuid(g2));
+    REQUIRE(g1 != g2);
+
+    TempDir tmp("qiv_inst_uuid");
+    const auto template_ud = tmp.path / "template.img";
+    write_dummy_file(template_ud, "CLEAN_TEMPLATE");
+
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    REQUIRE(mgr.developer_root() == (tmp.path / "instances" / ".developer"));
+    REQUIRE(mgr.developer_instance_dir("../escape").empty());
+    REQUIRE(mgr.developer_instance_dir("not-a-uuid").empty());
+
+    auto def = mgr.ensure_default_instance(template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(def.has_value());
+    REQUIRE(is_valid_instance_uuid(def->instance_uuid));
+
+    auto created = mgr.create_instance("UuidSource", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE(is_valid_instance_uuid(created->instance_uuid));
+    REQUIRE(created->instance_uuid != def->instance_uuid);
+
+    // Clone must generate a strictly distinct UUID and never copy .developer/<src_uuid>/ state.
+    const auto src_dev_dir = mgr.developer_instance_dir(created->instance_uuid);
+    REQUIRE_FALSE(src_dev_dir.empty());
+    write_dummy_file(src_dev_dir / "state.json", "{\"mode\":\"rooted\"}");
+
+    auto cloned = mgr.clone_instance(created->id, "UuidClone");
+    REQUIRE(cloned.has_value());
+    REQUIRE(is_valid_instance_uuid(cloned->instance_uuid));
+    REQUIRE(cloned->instance_uuid != created->instance_uuid);
+    REQUIRE_FALSE(mgr.has_developer_workspace(cloned->instance_uuid));
+    REQUIRE_FALSE(std::filesystem::exists(mgr.developer_instance_dir(cloned->instance_uuid)));
+
+    // Legacy instance.json missing "instance_uuid" migrates on load_instance and persists stably.
+    const auto legacy_dir = tmp.path / "instances" / "legacyuuid";
+    std::filesystem::create_directories(legacy_dir);
+    write_dummy_file(legacy_dir / "userdata.ext4.img", "ud");
+    write_dummy_file(
+        legacy_dir / "instance.json",
+        "{\n  \"id\": \"legacyuuid\",\n  \"name\": \"LegacyUuid\",\n  \"profile\": \"desktop\",\n"
+        "  \"vcpu_count\": 4,\n  \"ram_mb\": 4096,\n  \"width\": 1920,\n  \"height\": 1080,\n"
+        "  \"dpi\": 320,\n  \"refresh_hz\": 60\n}\n");
+
+    auto migrated1 = mgr.load_instance("legacyuuid");
+    REQUIRE(migrated1.has_value());
+    REQUIRE(is_valid_instance_uuid(migrated1->instance_uuid));
+    auto migrated2 = mgr.load_instance("legacyuuid");
+    REQUIRE(migrated2.has_value());
+    REQUIRE(migrated2->instance_uuid == migrated1->instance_uuid);
+
+    // Fail closed if legacy instance.json cannot be persisted with a new UUID.
+    const auto ro_dir = tmp.path / "instances" / "readonlyuuid";
+    std::filesystem::create_directories(ro_dir);
+    write_dummy_file(ro_dir / "userdata.ext4.img", "ud");
+    const auto ro_cfg_path = ro_dir / "instance.json";
+    write_dummy_file(
+        ro_cfg_path,
+        "{\n  \"id\": \"readonlyuuid\",\n  \"name\": \"ReadOnlyUuid\"\n}\n");
+    REQUIRE(SetFileAttributesW(ro_cfg_path.c_str(), FILE_ATTRIBUTE_READONLY) != FALSE);
+    const auto ro_res = mgr.load_instance("readonlyuuid");
+    (void)SetFileAttributesW(ro_cfg_path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    REQUIRE_FALSE(ro_res.has_value());
+}
+
+TEST_CASE("InstanceManager blocks delete when developer workspace exists and skips .developer dir", "[instance_manager][phase7b8]") {
+    TempDir tmp("qiv_inst_dev_guard");
+    const auto template_ud = tmp.path / "template.img";
+    write_dummy_file(template_ud, "CLEAN_TEMPLATE");
+
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto def = mgr.ensure_default_instance(template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(def.has_value());
+    auto inst = mgr.create_instance("RootedGuest", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(inst.has_value());
+
+    const auto dev_state = mgr.developer_instance_dir(inst->instance_uuid) / "state.json";
+    write_dummy_file(dev_state, "{\"mode\":\"rooted\"}");
+    REQUIRE(mgr.has_developer_workspace(inst->instance_uuid));
+
+    const auto listed = mgr.list_instances();
+    REQUIRE(listed.size() == 2u);
+
+    const auto blocked = mgr.delete_instance(inst->id);
+    REQUIRE_FALSE(blocked.has_value());
+    CHECK(blocked.error().find("developer workspace") != std::string::npos);
+    REQUIRE(std::filesystem::exists(mgr.config_path(inst->id)));
+    REQUIRE(std::filesystem::exists(dev_state));
+
+    std::error_code ec;
+    std::filesystem::remove_all(mgr.developer_instance_dir(inst->instance_uuid), ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE_FALSE(mgr.has_developer_workspace(inst->instance_uuid));
+
+    REQUIRE(mgr.delete_instance(inst->id).has_value());
+    REQUIRE_FALSE(std::filesystem::exists(mgr.instance_dir(inst->id)));
+}
+
+TEST_CASE("load_stock_instance_strict never recreates missing stock userdata", "[instance_manager][phase7b8]") {
+    TempDir tmp("qiv_inst_strict_stock");
+    const auto template_ud = tmp.path / "template.img";
+    write_dummy_file(template_ud, "CLEAN_TEMPLATE");
+
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto def = mgr.ensure_default_instance(template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(def.has_value());
+
+    const auto valid_strict = mgr.load_stock_instance_strict("default");
+    REQUIRE(valid_strict.has_value());
+    REQUIRE(valid_strict->id == "default");
+    REQUIRE(valid_strict->instance_uuid == def->instance_uuid);
+
+    std::error_code ec;
+    std::filesystem::remove(mgr.userdata_path("default"), ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE_FALSE(std::filesystem::exists(mgr.userdata_path("default")));
+
+    const auto missing_strict = mgr.load_stock_instance_strict("default");
+    REQUIRE_FALSE(missing_strict.has_value());
+    CHECK(missing_strict.error().find("stockMissing") != std::string::npos);
+    REQUIRE_FALSE(std::filesystem::exists(mgr.userdata_path("default")));
+
+    // Directory masquerading as userdata.ext4.img must also be rejected without recreation.
+    std::filesystem::create_directories(mgr.userdata_path("default"), ec);
+    REQUIRE_FALSE(ec);
+    const auto dir_strict = mgr.load_stock_instance_strict("default");
+    REQUIRE_FALSE(dir_strict.has_value());
+    CHECK(dir_strict.error().find("stockMissing") != std::string::npos);
+    REQUIRE(std::filesystem::is_directory(mgr.userdata_path("default"), ec));
+
+    // Missing instance config also fails with stockMissing.
+    const auto no_cfg_strict = mgr.load_stock_instance_strict("nonexistent-inst");
+    REQUIRE_FALSE(no_cfg_strict.has_value());
+    CHECK(no_cfg_strict.error().find("stockMissing") != std::string::npos);
+}

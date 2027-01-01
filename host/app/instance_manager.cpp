@@ -253,6 +253,21 @@ std::optional<StorageSizeInfo> query_sparse_stats_from_path(const std::filesyste
     return info;
 }
 
+bool is_regular_non_reparse_file(const std::filesystem::path& path) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+        return false;
+    }
+    std::error_code ec;
+    return std::filesystem::is_regular_file(path, ec) && !ec;
+}
+
 bool is_all_zero_buffer(const uint8_t* data, size_t len) noexcept {
     size_t i = 0u;
     while (i + sizeof(uint64_t) <= len) {
@@ -419,6 +434,7 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
     std::ostringstream oss;
     oss << "{\n"
         << "  \"id\": \"" << json_escape(clean.id) << "\",\n"
+        << "  \"instance_uuid\": \"" << json_escape(clean.instance_uuid) << "\",\n"
         << "  \"name\": \"" << json_escape(clean.name) << "\",\n"
         << "  \"profile\": \"" << (clean.profile == AndroidProfile::Desktop ? "desktop" : "low") << "\",\n"
         << "  \"vcpu_count\": " << clean.vcpu_count << ",\n"
@@ -496,6 +512,7 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     const auto& kv = *kv_res;
     InstanceConfig cfg{};
     if (auto it = kv.find("id"); it != kv.end()) { cfg.id = it->second; }
+    if (auto it = kv.find("instance_uuid"); it != kv.end()) { cfg.instance_uuid = it->second; }
     if (auto it = kv.find("name"); it != kv.end()) { cfg.name = it->second; }
     if (auto it = kv.find("profile"); it != kv.end()) {
         if (auto p = parse_android_profile(it->second); p.has_value()) {
@@ -977,6 +994,52 @@ bool is_valid_instance_id(std::string_view id) noexcept {
     return id[0] != '-';
 }
 
+bool is_valid_instance_uuid(std::string_view uuid) noexcept {
+    if (uuid.size() != 36u) {
+        return false;
+    }
+    for (size_t i = 0u; i < 36u; ++i) {
+        const char c = uuid[i];
+        if (i == 8u || i == 13u || i == 18u || i == 23u) {
+            if (c != '-') {
+                return false;
+            }
+        } else if (i == 14u) {
+            if (c != '4') {
+                return false;
+            }
+        } else if (i == 19u) {
+            if (c != '8' && c != '9' && c != 'a' && c != 'b') {
+                return false;
+            }
+        } else {
+            const bool is_lower_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!is_lower_hex) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::string generate_instance_uuid() {
+    std::array<uint8_t, 16> bytes{};
+    fill_random_bytes(bytes.data(), bytes.size());
+    bytes[6] = static_cast<uint8_t>((bytes[6] & 0x0Fu) | 0x40u);
+    bytes[8] = static_cast<uint8_t>((bytes[8] & 0x3Fu) | 0x80u);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(36u);
+    for (size_t i = 0u; i < 16u; ++i) {
+        if (i == 4u || i == 6u || i == 8u || i == 10u) {
+            out.push_back('-');
+        }
+        out.push_back(kHex[(bytes[i] >> 4) & 0x0Fu]);
+        out.push_back(kHex[bytes[i] & 0x0Fu]);
+    }
+    return out;
+}
+
 std::string generate_realistic_router_ssid() {
     static constexpr std::array<std::string_view, 6> kPrefixes = {
         "TP-Link_", "TP-Link_5G_", "Tenda_", "ASUS_5G_", "NETGEAR_", "Linksys_"
@@ -1437,6 +1500,36 @@ std::filesystem::path InstanceManager::thumbnail_path(std::string_view id) const
     return dir.empty() ? std::filesystem::path{} : (dir / "thumb.png");
 }
 
+std::filesystem::path InstanceManager::developer_root() const {
+    return root_ / ".developer";
+}
+
+std::filesystem::path InstanceManager::developer_instance_dir(std::string_view instance_uuid) const {
+    if (!is_valid_instance_uuid(instance_uuid)) {
+        return {};
+    }
+    return developer_root() / std::string(instance_uuid);
+}
+
+bool InstanceManager::has_developer_workspace(std::string_view instance_uuid) const noexcept {
+    if (!is_valid_instance_uuid(instance_uuid)) {
+        return false;
+    }
+    try {
+        const auto dir = developer_instance_dir(instance_uuid);
+        if (dir.empty()) {
+            return false;
+        }
+        const DWORD attrs = GetFileAttributesW(dir.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        return (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u;
+    } catch (...) {
+        return false;
+    }
+}
+
 std::expected<uint16_t, std::string> InstanceManager::allocate_next_adb_port() const {
     std::set<uint16_t> used;
     for (const auto& inst : list_instances()) {
@@ -1530,6 +1623,7 @@ std::expected<InstanceConfig, std::string> InstanceManager::ensure_default_insta
 
     InstanceConfig cfg{};
     cfg.id = "default";
+    cfg.instance_uuid = generate_instance_uuid();
     cfg.name = "QivPlayer (Default)";
     cfg.profile = default_profile;
     cfg.vcpu_count = (default_profile == AndroidProfile::Desktop) ? 4u : 2u;
@@ -1577,6 +1671,7 @@ std::expected<InstanceConfig, std::string> InstanceManager::create_instance(
     const std::string& id = *id_res;
     InstanceConfig cfg{};
     cfg.id = id;
+    cfg.instance_uuid = generate_instance_uuid();
     cfg.name = display_name.empty() ? id : std::string(display_name);
     cfg.profile = profile;
     cfg.vcpu_count = (profile == AndroidProfile::Desktop) ? 4u : 2u;
@@ -1628,6 +1723,7 @@ std::expected<InstanceConfig, std::string> InstanceManager::clone_instance(
     }
     InstanceConfig dst = *src_cfg;
     dst.id = *id_res;
+    dst.instance_uuid = generate_instance_uuid();
     dst.name = new_display_name.empty() ? dst.id : std::string(new_display_name);
     dst.device_name = resolve_device_name_from_display(dst.name);
     dst.wifi_ssid = generate_realistic_router_ssid();
@@ -1668,6 +1764,14 @@ std::expected<void, std::string> InstanceManager::delete_instance(std::string_vi
     }
     if (is_instance_running(id)) {
         return std::unexpected("Cannot delete running instance '" + std::string(id) + "'");
+    }
+    auto cfg = load_instance(id);
+    if (!cfg.has_value()) {
+        return std::unexpected(cfg.error());
+    }
+    if (has_developer_workspace(cfg->instance_uuid)) {
+        return std::unexpected(
+            "Instance has an active developer workspace; remove developer workspace first in Developer options");
     }
     const auto all = list_instances();
     const bool found = std::any_of(
@@ -1710,7 +1814,37 @@ std::expected<InstanceConfig, std::string> InstanceManager::load_instance(std::s
     }
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    return deserialize_instance_json(oss.str());
+    ifs.close();
+    auto cfg = deserialize_instance_json(oss.str());
+    if (!cfg.has_value()) {
+        return std::unexpected(cfg.error());
+    }
+    if (!is_valid_instance_uuid(cfg->instance_uuid)) {
+        cfg->instance_uuid = generate_instance_uuid();
+        if (auto sv = save_instance(*cfg); !sv.has_value()) {
+            return std::unexpected(
+                "Failed persisting migrated instance_uuid for '" + cfg->id + "': " + sv.error());
+        }
+    }
+    return cfg;
+}
+
+std::expected<InstanceConfig, std::string> InstanceManager::load_stock_instance_strict(
+    std::string_view id) const {
+    if (!is_valid_instance_id(id)) {
+        return std::unexpected("Invalid instance id: '" + std::string(id) + "'");
+    }
+    const auto cfg_path = config_path(id);
+    if (!is_regular_non_reparse_file(cfg_path)) {
+        return std::unexpected(
+            "stockMissing: missing or non-regular stock config '" + cfg_path.string() + "'");
+    }
+    const auto ud_path = userdata_path(id);
+    if (!is_regular_non_reparse_file(ud_path)) {
+        return std::unexpected(
+            "stockMissing: missing or non-regular stock userdata '" + ud_path.string() + "'");
+    }
+    return load_instance(id);
 }
 
 std::expected<void, std::string> InstanceManager::save_instance(const InstanceConfig& cfg) const {
@@ -1773,10 +1907,14 @@ std::vector<InstanceConfig> InstanceManager::list_instances() const {
         return out;
     }
     for (const auto& entry : std::filesystem::directory_iterator(root_, ec)) {
-        if (ec || !entry.is_directory()) {
+        std::error_code entry_ec;
+        if (ec || !entry.is_directory(entry_ec) || entry_ec) {
             continue;
         }
         const std::string id = entry.path().filename().string();
+        if (id.empty() || id.front() == '.') {
+            continue;
+        }
         if (auto cfg = load_instance(id); cfg.has_value()) {
             out.push_back(std::move(*cfg));
         }
