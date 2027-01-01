@@ -4,6 +4,7 @@
 #include <qiv/abi/qiv_blk_abi.h>
 #include <qiv/abi/qiv_ring.h>
 #include "app/instance_manager.hpp"
+#include "devices/device_set.hpp"
 #include "devices/qiv_blk.hpp"
 #include "vmm/ioapic.hpp"
 #include "vmm/qiv_bus.hpp"
@@ -550,4 +551,171 @@ TEST_CASE("QivBlkDevice executes barrier-ordered TRIM/DISCARD with NTFS sparse c
     REQUIRE(cmp.req_id == 99u);
     REQUIRE(cmp.status == QIV_BLK_STATUS_RO);
     ro_dev->stop();
+}
+
+TEST_CASE("DiskHandle safely ignores null and INVALID_HANDLE_VALUE and moves cleanly", "[qiv_blk][phase7b8]") {
+    using qiv::devices::DiskHandle;
+
+    {
+        DiskHandle null_h(nullptr);
+        REQUIRE_FALSE(null_h.valid());
+        REQUIRE(null_h.get() == nullptr);
+        null_h.reset();
+        REQUIRE_FALSE(null_h.valid());
+        REQUIRE(null_h.get() == INVALID_HANDLE_VALUE);
+    }
+
+    {
+        DiskHandle invalid_h(INVALID_HANDLE_VALUE);
+        REQUIRE_FALSE(invalid_h.valid());
+        REQUIRE(invalid_h.get() == INVALID_HANDLE_VALUE);
+        invalid_h.reset(nullptr);
+        REQUIRE_FALSE(invalid_h.valid());
+        REQUIRE(invalid_h.get() == nullptr);
+    }
+
+    HANDLE evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    REQUIRE(evt != nullptr);
+    {
+        DiskHandle h1(evt);
+        REQUIRE(h1.valid());
+        REQUIRE(h1.get() == evt);
+
+        DiskHandle h2(std::move(h1));
+        REQUIRE_FALSE(h1.valid());
+        REQUIRE(h1.get() == INVALID_HANDLE_VALUE);
+        REQUIRE(h2.valid());
+        REQUIRE(h2.get() == evt);
+
+        DiskHandle h3;
+        h3 = std::move(h2);
+        REQUIRE_FALSE(h2.valid());
+        REQUIRE(h3.valid());
+        REQUIRE(h3.get() == evt);
+    }
+    // After h3 goes out of scope, evt must be closed once (so CloseHandle returns FALSE / ERROR_INVALID_HANDLE).
+    SetLastError(NO_ERROR);
+    REQUIRE(CloseHandle(evt) == FALSE);
+    REQUIRE(GetLastError() == ERROR_INVALID_HANDLE);
+}
+
+TEST_CASE("QivBlkDevice::adopt preserves discard flag and rejects invalid handle or double attach", "[qiv_blk][phase7b8]") {
+    using qiv::devices::DiskHandle;
+    using qiv::devices::QivBlkDevice;
+
+    REQUIRE_FALSE(QivBlkDevice::adopt(DiskHandle(INVALID_HANDLE_VALUE), false).has_value());
+    REQUIRE_FALSE(QivBlkDevice::adopt(DiskHandle(nullptr), true).has_value());
+
+    const auto disk_path = create_temp_disk_file("qiv_test_blk_adopt.img", 1ULL << 20);
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{disk_path};
+
+    {
+        DiskHandle rw_h(CreateFileW(
+            disk_path.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+            nullptr));
+        REQUIRE(rw_h.valid());
+
+        auto rw_res = QivBlkDevice::adopt(std::move(rw_h), false);
+        INFO((rw_res.has_value() ? std::string("OK") : rw_res.error()));
+        REQUIRE(rw_res.has_value());
+        REQUIRE_FALSE(rw_h.valid());
+        auto rw_dev = std::move(*rw_res);
+        REQUIRE(rw_dev->capacity_sectors() == (1ULL << 20) / QIV_BLK_SECTOR_SIZE);
+        REQUIRE_FALSE(rw_dev->read_only());
+        REQUIRE(rw_dev->discard_enabled());
+
+        auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+        REQUIRE(part_res.has_value());
+        auto part = std::move(*part_res);
+        auto slabs_res = qiv::vmm::SlabAllocator::create(part, 64ULL << 20);
+        REQUIRE(slabs_res.has_value());
+        auto slabs = std::move(*slabs_res);
+        REQUIRE(slabs.commit_initial_ram(64ULL << 20).has_value());
+        qiv::vmm::VirtualIoApic ioapic([](uint32_t, uint32_t, bool, bool) {});
+        auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+        REQUIRE(bus_res.has_value());
+        auto qbus = std::move(*bus_res);
+
+        REQUIRE(rw_dev->attach(qbus, slabs).has_value());
+        REQUIRE_FALSE(rw_dev->attach(qbus, slabs).has_value());
+    }
+
+    {
+        DiskHandle ro_h(CreateFileW(
+            disk_path.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+            nullptr));
+        REQUIRE(ro_h.valid());
+
+        auto ro_res = QivBlkDevice::adopt(std::move(ro_h), true);
+        INFO((ro_res.has_value() ? std::string("OK") : ro_res.error()));
+        REQUIRE(ro_res.has_value());
+        auto ro_dev = std::move(*ro_res);
+        REQUIRE(ro_dev->capacity_sectors() == (1ULL << 20) / QIV_BLK_SECTOR_SIZE);
+        REQUIRE(ro_dev->read_only());
+        REQUIRE_FALSE(ro_dev->discard_enabled());
+    }
+}
+
+TEST_CASE("DeviceSet::attach_verified rejects mixed or null disks and attaches verified disks", "[qiv_blk][hw][phase7b8]") {
+    using qiv::devices::DeviceSet;
+    using qiv::devices::DeviceSetConfig;
+    using qiv::devices::DiskHandle;
+    using qiv::devices::QivBlkDevice;
+
+    const auto disk_path = create_temp_disk_file("qiv_test_attach_verified.img", 1ULL << 20);
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{disk_path};
+
+    qiv::vmm::RawGuestConfig raw_cfg{};
+    raw_cfg.vcpu_count = 1;
+    raw_cfg.initial_ram_bytes = 64ULL << 20;
+    raw_cfg.max_ram_bytes = 64ULL << 20;
+    auto vm_res = qiv::vmm::Vm::create_raw_64bit(raw_cfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    // Non-empty cfg.blk_disks must fail closed when calling attach_verified.
+    DeviceSetConfig mixed_cfg{};
+    mixed_cfg.blk_disks.push_back({.image_path = disk_path, .read_only = true});
+    REQUIRE_FALSE(DeviceSet::attach_verified(*vm, mixed_cfg, {}).has_value());
+
+    // Null element in verified_disks must fail closed before attaching anything.
+    std::vector<std::unique_ptr<QivBlkDevice>> null_disks;
+    null_disks.push_back(nullptr);
+    REQUIRE_FALSE(DeviceSet::attach_verified(*vm, DeviceSetConfig{}, std::move(null_disks)).has_value());
+
+    // Happy path: adopt verified read-only handle and attach via DeviceSet::attach_verified.
+    DiskHandle dh(CreateFileW(
+        disk_path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+        nullptr));
+    REQUIRE(dh.valid());
+    auto blk_res = QivBlkDevice::adopt(std::move(dh), true);
+    REQUIRE(blk_res.has_value());
+
+    std::vector<std::unique_ptr<QivBlkDevice>> verified;
+    verified.push_back(std::move(*blk_res));
+    auto ds_res = DeviceSet::attach_verified(*vm, DeviceSetConfig{}, std::move(verified));
+    INFO((ds_res.has_value() ? std::string("OK") : ds_res.error()));
+    REQUIRE(ds_res.has_value());
+    REQUIRE((*ds_res)->blk_count() == 1u);
 }

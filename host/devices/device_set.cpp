@@ -17,25 +17,15 @@ DeviceSet::~DeviceSet() {
     blk_devices_.clear();
 }
 
-std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
+std::expected<void, std::string> DeviceSet::init_non_block_devices(
     qiv::vmm::Vm& vm,
     const DeviceSetConfig& cfg) {
-    auto ds = std::unique_ptr<DeviceSet>(new DeviceSet());
-
-    for (const auto& disk : cfg.blk_disks) {
-        auto blk_res = QivBlkDevice::create(vm.qiv_bus(), vm.slabs(), disk);
-        if (!blk_res.has_value()) {
-            return std::unexpected(blk_res.error());
-        }
-        ds->blk_devices_.push_back(std::move(*blk_res));
-    }
-
     if (cfg.enable_adb) {
         auto adb_res = QivAdbBridge::create(vm.qiv_bus(), {.port = cfg.adb_port});
         if (!adb_res.has_value()) {
             return std::unexpected(adb_res.error());
         }
-        ds->adb_bridge_ = std::move(*adb_res);
+        adb_bridge_ = std::move(*adb_res);
     }
 
     if (cfg.asg_external_worker != nullptr) {
@@ -44,13 +34,13 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         if (!asg_res.has_value()) {
             return std::unexpected(asg_res.error());
         }
-        ds->asg_device_ = std::move(*asg_res);
+        asg_device_ = std::move(*asg_res);
     } else if (cfg.asg_session_factory) {
         auto asg_res = QivAsgDevice::create(vm.partition(), vm.qiv_bus(), cfg.asg_session_factory);
         if (!asg_res.has_value()) {
             return std::unexpected(asg_res.error());
         }
-        ds->asg_device_ = std::move(*asg_res);
+        asg_device_ = std::move(*asg_res);
     }
 
     if (cfg.enable_balloon) {
@@ -60,7 +50,7 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         if (!bal_res.has_value()) {
             return std::unexpected(bal_res.error());
         }
-        ds->balloon_device_ = std::move(*bal_res);
+        balloon_device_ = std::move(*bal_res);
     }
 
     if (cfg.enable_touch) {
@@ -68,7 +58,7 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         if (!touch_res.has_value()) {
             return std::unexpected(touch_res.error());
         }
-        ds->touch_device_ = std::move(*touch_res);
+        touch_device_ = std::move(*touch_res);
     }
 
     if (cfg.enable_audio) {
@@ -82,7 +72,7 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         if (!aud_res.has_value()) {
             return std::unexpected(aud_res.error());
         }
-        ds->audio_device_ = std::move(*aud_res);
+        audio_device_ = std::move(*aud_res);
     }
 
     if (cfg.enable_net) {
@@ -90,7 +80,7 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         if (!net_res.has_value()) {
             return std::unexpected(net_res.error());
         }
-        ds->net_device_ = std::move(*net_res);
+        net_device_ = std::move(*net_res);
     }
 
     if (cfg.enable_camera) {
@@ -101,7 +91,7 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         if (!cam_res.has_value()) {
             return std::unexpected(cam_res.error());
         }
-        ds->camera_device_ = std::move(*cam_res);
+        camera_device_ = std::move(*cam_res);
     }
 
     if (cfg.enable_gnss) {
@@ -109,7 +99,7 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         if (!gnss_res.has_value()) {
             return std::unexpected(gnss_res.error());
         }
-        ds->gnss_device_ = std::move(*gnss_res);
+        gnss_device_ = std::move(*gnss_res);
     }
 
     if (cfg.enable_video) {
@@ -117,7 +107,59 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         if (!vid_res.has_value()) {
             return std::unexpected(vid_res.error());
         }
-        ds->video_device_ = std::move(*vid_res);
+        video_device_ = std::move(*vid_res);
+    }
+
+    return {};
+}
+
+std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
+    qiv::vmm::Vm& vm,
+    const DeviceSetConfig& cfg) {
+    auto ds = std::unique_ptr<DeviceSet>(new DeviceSet());
+
+    for (const auto& disk : cfg.blk_disks) {
+        auto blk_res = QivBlkDevice::create(vm.qiv_bus(), vm.slabs(), disk);
+        if (!blk_res.has_value()) {
+            return std::unexpected(blk_res.error());
+        }
+        ds->blk_devices_.push_back(std::move(*blk_res));
+    }
+
+    auto rest_res = ds->init_non_block_devices(vm, cfg);
+    if (!rest_res.has_value()) {
+        return std::unexpected(rest_res.error());
+    }
+
+    return ds;
+}
+
+std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::attach_verified(
+    qiv::vmm::Vm& vm,
+    const DeviceSetConfig& cfg,
+    std::vector<std::unique_ptr<QivBlkDevice>> verified_disks) {
+    if (!cfg.blk_disks.empty()) {
+        return std::unexpected(
+            "DeviceSet::attach_verified: cfg.blk_disks must be empty when attaching verified disks");
+    }
+    for (const auto& disk : verified_disks) {
+        if (!disk) {
+            return std::unexpected("DeviceSet::attach_verified: null QivBlkDevice in verified_disks");
+        }
+    }
+
+    auto ds = std::unique_ptr<DeviceSet>(new DeviceSet());
+    for (auto& disk : verified_disks) {
+        auto attach_res = disk->attach(vm.qiv_bus(), vm.slabs());
+        if (!attach_res.has_value()) {
+            return std::unexpected(attach_res.error());
+        }
+        ds->blk_devices_.push_back(std::move(disk));
+    }
+
+    auto rest_res = ds->init_non_block_devices(vm, cfg);
+    if (!rest_res.has_value()) {
+        return std::unexpected(rest_res.error());
     }
 
     return ds;

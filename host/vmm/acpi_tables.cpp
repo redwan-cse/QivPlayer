@@ -54,15 +54,18 @@ void finalize_sdt_checksum(std::vector<uint8_t>& table) noexcept {
     table[9] = compute_checksum(table);
 }
 
-bool write_bytes(SlabAllocator& mem, uint64_t gpa, std::span<const uint8_t> data) noexcept {
+bool write_bytes(BootMemory mem, uint64_t gpa, std::span<const uint8_t> data) noexcept {
     return mem.write_gpa(gpa, std::as_bytes(data));
 }
 
 } // namespace
 
 std::expected<uint64_t, std::string> write_minimal_acpi_tables(
-    SlabAllocator& mem,
+    BootMemory mem,
     uint32_t vcpu_count) {
+    if (!mem.valid()) {
+        return std::unexpected("write_minimal_acpi_tables: invalid BootMemory");
+    }
     if (vcpu_count == 0 || vcpu_count > 64) {
         return std::unexpected("write_minimal_acpi_tables: vcpu_count must be between 1 and 64");
     }
@@ -184,6 +187,12 @@ std::expected<uint64_t, std::string> write_minimal_acpi_tables(
     }
 
     return kRsdpGpa;
+}
+
+std::expected<uint64_t, std::string> write_minimal_acpi_tables(
+    SlabAllocator& mem,
+    uint32_t vcpu_count) {
+    return write_minimal_acpi_tables(BootMemory(mem), vcpu_count);
 }
 
 } // namespace qiv::vmm

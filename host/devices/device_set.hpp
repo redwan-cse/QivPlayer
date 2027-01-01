@@ -62,6 +62,11 @@ public:
         qiv::vmm::Vm& vm,
         const DeviceSetConfig& cfg);
 
+    [[nodiscard]] static std::expected<std::unique_ptr<DeviceSet>, std::string> attach_verified(
+        qiv::vmm::Vm& vm,
+        const DeviceSetConfig& cfg,
+        std::vector<std::unique_ptr<QivBlkDevice>> verified_disks);
+
     void start();
     void stop();
 
@@ -81,6 +86,10 @@ public:
 
 private:
     DeviceSet() = default;
+
+    [[nodiscard]] std::expected<void, std::string> init_non_block_devices(
+        qiv::vmm::Vm& vm,
+        const DeviceSetConfig& cfg);
 
     std::vector<std::unique_ptr<QivBlkDevice>> blk_devices_;
     std::unique_ptr<QivAdbBridge> adb_bridge_;

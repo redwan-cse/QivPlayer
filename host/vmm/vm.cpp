@@ -140,15 +140,20 @@ std::expected<std::unique_ptr<Vm>, std::string> Vm::create_and_load(const VmConf
         return std::unexpected(common_res.error());
     }
 
-    LinuxBootConfig boot_cfg{};
-    boot_cfg.bzimage_path = cfg.bzimage_path;
-    boot_cfg.initramfs_path = cfg.initramfs_path;
-    boot_cfg.extra_initramfs_cpio = cfg.extra_initramfs_cpio;
-    boot_cfg.cmdline = cfg.cmdline;
-    boot_cfg.vcpu_count = cfg.vcpu_count;
-    boot_cfg.committed_ram_bytes = vm->slabs_.committed_bytes();
-
-    auto boot_res = load_linux_64bit(vm->slabs_, boot_cfg);
+    std::expected<LinuxBootResult, std::string> boot_res =
+        std::unexpected(std::string("Vm::create_and_load: uninitialized loader"));
+    if (cfg.verified_loader != nullptr) {
+        boot_res = cfg.verified_loader->load(BootMemory(vm->slabs_));
+    } else {
+        LinuxBootConfig boot_cfg{};
+        boot_cfg.bzimage_path = cfg.bzimage_path;
+        boot_cfg.initramfs_path = cfg.initramfs_path;
+        boot_cfg.extra_initramfs_cpio = cfg.extra_initramfs_cpio;
+        boot_cfg.cmdline = cfg.cmdline;
+        boot_cfg.vcpu_count = cfg.vcpu_count;
+        boot_cfg.committed_ram_bytes = vm->slabs_.committed_bytes();
+        boot_res = load_linux_64bit(vm->slabs_, boot_cfg);
+    }
     if (!boot_res.has_value()) {
         return std::unexpected(boot_res.error());
     }
