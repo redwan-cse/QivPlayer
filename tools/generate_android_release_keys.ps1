@@ -175,7 +175,7 @@ function Assert-SafeExternalKeyDirectory {
     return $canonicalTarget
 }
 
-function Set-StrictOwnerOnlyAclForItem {
+function Protect-OwnerOnlyAclItem {
     param(
         [Parameter(Mandatory = $true)]
         [string]$ItemPath,
@@ -256,11 +256,11 @@ function Protect-OwnerOnlyAcl {
         throw 'Unable to resolve current Windows user SID for owner-only ACL hardening.'
     }
 
-    Set-StrictOwnerOnlyAclForItem -ItemPath $Path -IsDirectory $true -SystemSid $systemSid -OwnerSid $ownerSid
+    Protect-OwnerOnlyAclItem -ItemPath $Path -IsDirectory $true -SystemSid $systemSid -OwnerSid $ownerSid
 
     if ($Recursive) {
         Get-ChildItem -LiteralPath $Path -File -Force | ForEach-Object {
-            Set-StrictOwnerOnlyAclForItem -ItemPath $_.FullName -IsDirectory $false -SystemSid $systemSid -OwnerSid $ownerSid
+            Protect-OwnerOnlyAclItem -ItemPath $_.FullName -IsDirectory $false -SystemSid $systemSid -OwnerSid $ownerSid
         }
     }
 }
