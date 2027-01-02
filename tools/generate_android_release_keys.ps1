@@ -265,7 +265,33 @@ function Protect-OwnerOnlyAcl {
     }
 }
 
-if ($Subject -notmatch '^/[A-Za-z0-9=/ ,._-]+$') {
+function Invoke-WslCommand {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Distro,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$ExecArgs
+    )
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $exitCode = -1
+    $output = @()
+    try {
+        $output = @(& wsl.exe -d $Distro --exec @ExecArgs 2>&1)
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Output   = $output
+    }
+}
+
+if ($Subject -notmatch '^(?:/[A-Za-z][A-Za-z0-9]*=[A-Za-z0-9 ,._-]+)+$') {
     throw "Invalid X.509 Subject DN format: '$Subject'"
 }
 
@@ -308,20 +334,20 @@ New-Item -ItemType Directory -Force -Path $resolvedOut | Out-Null
 Protect-OwnerOnlyAcl -Path $resolvedOut
 
 $winForward = $resolvedOut.Replace('\', '/')
-$wslOut = (& wsl.exe -d $WslDistro --exec wslpath -u $winForward 2>&1)
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed translating OutDir to WSL path (exit=$LASTEXITCODE): $($wslOut -join ' ')"
+$wslOutRes = Invoke-WslCommand -Distro $WslDistro -ExecArgs @('wslpath', '-u', $winForward)
+if ($wslOutRes.ExitCode -ne 0) {
+    throw "Failed translating OutDir to WSL path (exit=$($wslOutRes.ExitCode)): $($wslOutRes.Output -join ' ')"
 }
-$wslOutStr = ($wslOut | Out-String).Trim()
+$wslOutStr = ($wslOutRes.Output | Out-String).Trim()
 if ([string]::IsNullOrWhiteSpace($wslOutStr)) {
     throw 'WSL wslpath returned an empty path.'
 }
 
-$wslRepo = (& wsl.exe -d $WslDistro --exec wslpath -u ($repoRoot.Replace('\', '/')) 2>&1)
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed translating RepoRoot to WSL path (exit=$LASTEXITCODE): $($wslRepo -join ' ')"
+$wslRepoRes = Invoke-WslCommand -Distro $WslDistro -ExecArgs @('wslpath', '-u', ($repoRoot.Replace('\', '/')))
+if ($wslRepoRes.ExitCode -ne 0) {
+    throw "Failed translating RepoRoot to WSL path (exit=$($wslRepoRes.ExitCode)): $($wslRepoRes.Output -join ' ')"
 }
-$wslRepoStr = ($wslRepo | Out-String).Trim()
+$wslRepoStr = ($wslRepoRes.Output | Out-String).Trim()
 if ([string]::IsNullOrWhiteSpace($wslRepoStr)) {
     throw 'WSL wslpath returned an empty repo path.'
 }
@@ -360,16 +386,16 @@ printf 'key=apex_payload pubkey_sha256=%s\n' "${pub_fp}"
 $tmpScriptWin = Join-Path ([System.IO.Path]::GetTempPath()) ("qiv_d8_keygen_" + [Guid]::NewGuid().ToString('N') + '.sh')
 try {
     [System.IO.File]::WriteAllBytes($tmpScriptWin, [System.Text.Encoding]::UTF8.GetBytes($bashScript))
-    $wslScriptRaw = (& wsl.exe -d $WslDistro --exec wslpath -u ($tmpScriptWin.Replace('\', '/')) 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed translating temporary keygen script path (exit=$LASTEXITCODE): $($wslScriptRaw -join ' ')"
+    $wslScriptRes = Invoke-WslCommand -Distro $WslDistro -ExecArgs @('wslpath', '-u', ($tmpScriptWin.Replace('\', '/')))
+    if ($wslScriptRes.ExitCode -ne 0) {
+        throw "Failed translating temporary keygen script path (exit=$($wslScriptRes.ExitCode)): $($wslScriptRes.Output -join ' ')"
     }
-    $wslScriptPath = ($wslScriptRaw | Out-String).Trim()
-    $bashOut = & wsl.exe -d $WslDistro --exec bash $wslScriptPath $wslOutStr $Subject $wslRepoStr 2>&1
-    $bashRc = $LASTEXITCODE
-    if ($bashRc -ne 0) {
-        throw "OpenSSL release key generation failed inside WSL2 (exit=$bashRc): $($bashOut -join ' ')"
+    $wslScriptPath = ($wslScriptRes.Output | Out-String).Trim()
+    $bashRes = Invoke-WslCommand -Distro $WslDistro -ExecArgs @('bash', $wslScriptPath, $wslOutStr, $Subject, $wslRepoStr)
+    if ($bashRes.ExitCode -ne 0) {
+        throw "OpenSSL release key generation failed inside WSL2 (exit=$($bashRes.ExitCode)): $($bashRes.Output -join ' ')"
     }
+    $bashOut = $bashRes.Output
 }
 finally {
     if (Test-Path -LiteralPath $tmpScriptWin) {

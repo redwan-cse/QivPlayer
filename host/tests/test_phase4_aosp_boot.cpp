@@ -345,7 +345,7 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
     const bool strict_gate = (GetEnvironmentVariableW(L"QIV_REQUIRE_PHASE4_AOSP", req_buf, 16) > 0u);
 
     auto plan_res = qiv::app::build_android_launch_plan(
-        stage_dir, bzimage, qiv::app::AndroidProfile::Low, 5555u);
+        stage_dir, bzimage, qiv::app::AndroidProfile::Low, 0u);
     if (!plan_res.has_value()) {
         if (!strict_gate) {
             SKIP("Staged AOSP 16 images not present yet (" + plan_res.error() +
@@ -392,12 +392,10 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
     REQUIRE(angle_res.has_value());
     auto angle = std::move(*angle_res);
 
-    // Stop any lingering global port-5037 adb.exe server so its built-in emulator-5554 scanner
-    // does not hijack 127.0.0.1:5555 during boot (QivAdbBridge S4.5 protects guest-authenticated
-    // clients), then isolate all Phase 4 ADB traffic under PrivateAdbSupervisor.
+    // Isolate all Phase 4 ADB traffic under PrivateAdbSupervisor using an ephemeral loopback port
+    // (!= 5555..5585) so any developer global adb.exe server is untouched.
     const auto adb_exe_path = qiv::app::find_host_adb_executable();
     REQUIRE_FALSE(adb_exe_path.empty());
-    (void)run_process_capture(adb_exe_path.wstring(), L"kill-server", 5000u);
 
     struct TempAdbHome {
         std::filesystem::path dir;
@@ -535,6 +533,9 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
     INFO((ds_res.has_value() ? std::string("OK") : ds_res.error()));
     REQUIRE(ds_res.has_value());
     auto devices = std::move(*ds_res);
+    const uint16_t bound_adb_port = devices->adb_bound_port();
+    REQUIRE(bound_adb_port != 0u);
+    REQUIRE(bound_adb_port != 5555u);
 
     struct MainVmGuard {
         qiv::vmm::Vm* vm = nullptr;
@@ -611,21 +612,22 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
     REQUIRE(boot_completed_sec < 15.0);
     REQUIRE(exit_stats.halt_exits == 0u);
 
-    // Gate 3a: Verify ADB port 5555 is bound STRICTLY to 127.0.0.1 (never 0.0.0.0 or [::]).
+    // Gate 3a: Verify bound ADB port is bound STRICTLY to 127.0.0.1 (never 0.0.0.0 or [::]).
+    const std::string port_str = std::to_string(bound_adb_port);
     const std::wstring netstat_exe = locate_executable(L"netstat.exe");
     REQUIRE_FALSE(netstat_exe.empty());
     const auto ns = run_process_capture(netstat_exe, L"-ano");
     REQUIRE(ns.launched);
-    REQUIRE(ns.output.find("127.0.0.1:5555") != std::string::npos);
-    REQUIRE(ns.output.find("0.0.0.0:5555") == std::string::npos);
-    REQUIRE(ns.output.find("[::]:5555") == std::string::npos);
+    REQUIRE(ns.output.find("127.0.0.1:" + port_str) != std::string::npos);
+    REQUIRE(ns.output.find("0.0.0.0:" + port_str) == std::string::npos);
+    REQUIRE(ns.output.find("[::]:" + port_str) == std::string::npos);
 
     // Gate 3b: Loopback ADB connect, ro.adb.secure == 1, logcat, and streamed APK install.
     auto adb_shell = [&](std::wstring_view cmd, uint32_t timeout_ms = 15000u) {
         const std::array<std::wstring_view, 2> args{L"shell", cmd};
-        return adb_sup->run_for_device(plan.adb_port, args, timeout_ms);
+        return adb_sup->run_for_device(bound_adb_port, args, timeout_ms);
     };
-    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(plan.adb_port);
+    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(bound_adb_port);
     const std::array<std::wstring_view, 2> disc_args{L"disconnect", serial_id};
     const std::array<std::wstring_view, 2> conn_args{L"connect", serial_id};
 
@@ -650,7 +652,7 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
     REQUIRE(trim_ascii(enforce_res->stdout_text) == "Enforcing");
 
     static constexpr std::array<std::wstring_view, 4> kLogcatTailArgs{L"logcat", L"-d", L"-t", L"20"};
-    const auto logcat_res = adb_sup->run_for_device(plan.adb_port, kLogcatTailArgs, 10000u);
+    const auto logcat_res = adb_sup->run_for_device(bound_adb_port, kLogcatTailArgs, 10000u);
     REQUIRE(logcat_res.has_value());
     REQUIRE(logcat_res->exit_code == 0);
     REQUIRE(logcat_res->stdout_text.size() > 32u);
@@ -692,7 +694,7 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
     REQUIRE(std::filesystem::exists(apk_path));
     const std::wstring apk_path_w = apk_path.wstring();
     const std::array<std::wstring_view, 3> install_args{L"install", L"-r", apk_path_w};
-    const auto install_res = adb_sup->run_for_device(plan.adb_port, install_args, 20000u);
+    const auto install_res = adb_sup->run_for_device(bound_adb_port, install_args, 20000u);
     REQUIRE(install_res.has_value());
     const std::string install_combined = install_res->stdout_text + install_res->stderr_text;
     INFO("adb_install_out=" << install_combined);
@@ -731,7 +733,7 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
     // Run 128 MiB allocation workload, exit app, and reclaim >= 64 MiB Windows commit via qiv_balloon.
     (void)adb_shell(L"am force-stop com.qivplayer.testapk", 5000u);
     static constexpr std::array<std::wstring_view, 2> kLogcatClearArgs{L"logcat", L"-c"};
-    (void)adb_sup->run_for_device(plan.adb_port, kLogcatClearArgs, 5000u);
+    (void)adb_sup->run_for_device(bound_adb_port, kLogcatClearArgs, 5000u);
     const auto start_alloc = adb_shell(
         L"am start -W -n com.qivplayer.testapk/android.app.NativeActivity --ei alloc_mb 128",
         15000u);
@@ -740,7 +742,7 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
     std::this_thread::sleep_for(std::chrono::seconds(2));
     static constexpr std::array<std::wstring_view, 4> kLogcatApkArgs{
         L"logcat", L"-d", L"-s", L"QivTestApk:V"};
-    const auto apk_log = adb_sup->run_for_device(plan.adb_port, kLogcatApkArgs, 5000u);
+    const auto apk_log = adb_sup->run_for_device(bound_adb_port, kLogcatApkArgs, 5000u);
     REQUIRE(apk_log.has_value());
     INFO("apk_alloc_log=" << apk_log->stdout_text);
     REQUIRE(apk_log->stdout_text.find("QIV_TEST_APK_ALLOC_DONE mb=128") != std::string::npos);

@@ -233,4 +233,63 @@ namespace detail {
     return hits;
 }
 
+/// Returns true iff VINTF manifest XML text declares any `format="hidl"` or `format='hidl'`
+/// attribute (case-insensitive, allowing whitespace around `=`).
+[[nodiscard]] inline bool contains_hidl_vintf_entry(std::string_view vintf_xml) noexcept {
+    auto ascii_lower = [](char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    auto is_ws = [](char c) noexcept -> bool {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+
+    constexpr std::string_view kKey = "format";
+    constexpr std::string_view kVal = "hidl";
+    const size_t n = vintf_xml.size();
+    for (size_t i = 0u; i + kKey.size() < n; ++i) {
+        if (i > 0u && !is_ws(vintf_xml[i - 1u]) && vintf_xml[i - 1u] != '<') {
+            continue;
+        }
+        bool key_match = true;
+        for (size_t k = 0u; k < kKey.size(); ++k) {
+            if (ascii_lower(vintf_xml[i + k]) != kKey[k]) {
+                key_match = false;
+                break;
+            }
+        }
+        if (!key_match) {
+            continue;
+        }
+        size_t p = i + kKey.size();
+        while (p < n && is_ws(vintf_xml[p])) {
+            ++p;
+        }
+        if (p >= n || vintf_xml[p] != '=') {
+            continue;
+        }
+        ++p;
+        while (p < n && is_ws(vintf_xml[p])) {
+            ++p;
+        }
+        if (p >= n || (vintf_xml[p] != '"' && vintf_xml[p] != '\'')) {
+            continue;
+        }
+        const char quote = vintf_xml[p++];
+        if (p + kVal.size() >= n) {
+            continue;
+        }
+        bool val_match = true;
+        for (size_t k = 0u; k < kVal.size(); ++k) {
+            if (ascii_lower(vintf_xml[p + k]) != kVal[k]) {
+                val_match = false;
+                break;
+            }
+        }
+        if (val_match && vintf_xml[p + kVal.size()] == quote) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace qiv::phase7b

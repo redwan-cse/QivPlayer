@@ -311,16 +311,16 @@ try {
     $filters = @(
         # Primary / Core gates (4 filters -> 14 tests)
         '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6g][multiwindow][hw]',
-        # Unswitched host GPU / D3D11 / ANGLE / Vulkan / Video / Cache / Transcoder / Interop (9 filters -> 39 tests)
+        # Unswitched host GPU / D3D11 / ANGLE / Vulkan / Video / Cache / Transcoder / Interop (9 filters -> 43 tests)
         '[angle][hw]~[gpu_worker]', '[vulkan][hw]~[phase7a]~[phase7a5]', '[d3d11][hw]', '[interop][hw]', '[cache][hw]', '[transcode][hw]',
         '[video][hw]', '[gpu_worker][hw]', '[hal][memtrack][hw]',
-        # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 35 tests)
+        # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 38 tests)
         '[whpx][hw]', '[vm][hw]', '[qiv_bus][hw]', '[slab][hw]', '[blk][hw]', '[adb][hw]~[phase7a5]',
         '[asg][hw]', '[balloon][hw]', '[touch][hw]', '[audio][hw]~[phase7a5]~[phase7b]', '[net][hw]~[audio]~[phase7a5]',
         '[wifi][hw]', '[kernel][hw]',
         # Unswitched Linux 6.1 Phase 1-3 gates (3 filters -> 3 tests)
         '[phase1][hw]', '[phase2][hw]', '[phase3][hw]',
-        # Switched AOSP Phase 4 & 6A-6H gates (17 filters -> 18 tests)
+        # Switched AOSP Phase 4 & 6A-6H gates (17 filters -> 19 tests)
         '[phase4][hw]', '[phase6a][hw]~[gms]', '[phase6a][gms][hw]',
         '[phase6b][hw]~[gms]', '[phase6b][gms][hw]', '[phase6d][multires][hw]',
         '[phase6e][media][hw]', '[phase6e][storage][hw]', '[phase6e][reboot][hw]', '[phase6e][identity][hw]',
@@ -351,19 +351,20 @@ try {
         # wait strictly on the child process handle so a detached adb fork-server cannot hold a
         # PowerShell pipe open and hang the runner.
         $resolvedExe = (Resolve-Path -LiteralPath $exe).Path
+        $rc = -1
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & python -c "import subprocess, sys; f=open(sys.argv[1],'wb'); p=subprocess.Popen(sys.argv[2:], stdout=f, stderr=subprocess.STDOUT, close_fds=True); rc=p.wait(); f.close(); sys.exit(rc)" $filterOut $resolvedExe $filter -r console -r "junit::out=$junit"
+            & python -c "import subprocess, sys; f=None`nwith open(sys.argv[1],'wb') as f: p=subprocess.Popen(sys.argv[2:], stdout=f, stderr=subprocess.STDOUT, close_fds=True); rc=p.wait()`nsys.exit(rc)" $filterOut $resolvedExe $filter -r console -r "junit::out=$junit"
             $rc = $LASTEXITCODE
         }
         finally {
             $ErrorActionPreference = $prevEap
         }
         if (Test-Path -LiteralPath $filterOut) {
-            $chunk = Get-Content -Raw -LiteralPath $filterOut -ErrorAction SilentlyContinue
+            $chunk = Get-Content -Raw -Encoding UTF8 -LiteralPath $filterOut -ErrorAction SilentlyContinue
             if (-not [string]::IsNullOrEmpty($chunk)) {
-                Add-Content -LiteralPath $log -Value $chunk
+                Add-Content -Encoding UTF8 -LiteralPath $log -Value $chunk
             }
             Remove-Item -LiteralPath $filterOut -Force -ErrorAction SilentlyContinue
         }

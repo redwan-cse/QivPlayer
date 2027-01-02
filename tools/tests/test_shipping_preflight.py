@@ -122,6 +122,93 @@ class ShippingPreflightTests(unittest.TestCase):
             )
             self.assertNotEqual(res_bad.returncode, 0)
 
+    def test_shipping_checkers_catch_mixed_case_magisk_and_nested_out_prod_leaks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qiv_ship_case_") as td:
+            root = pathlib.Path(td)
+            for idx, (entry, body) in enumerate(
+                (
+                    ("SYSTEM/app/qivtestapk/qivtestapk.apk", b"apk"),
+                    ("SYSTEM/app/Magisk/magisk.apk", b"apk"),
+                    ("SYSTEM/system_ext/etc/selinux/system_ext_sepolicy.cil", b"(type QIVROOT_STATUS_FILE)\n"),
+                )
+            ):
+                bad_zip = root / f"case-{idx}.zip"
+                with zipfile.ZipFile(bad_zip, "w") as zf:
+                    zf.writestr("SYSTEM/priv-app/Settings/Settings.apk", b"ok")
+                    zf.writestr(entry, body)
+                res = subprocess.run(
+                    [sys.executable, str(CHECK_SHIPPING_PY), "--target-files", str(bad_zip)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, f"target_files checker missed {entry}")
+
+            # Nested unknown directory under OUT_PROD containing magisk or lowercase test APK must be caught.
+            out_prod = root / "out_prod"
+            nested = out_prod / "system" / "priv-app" / "NestedTool"
+            nested.mkdir(parents=True)
+            (nested / "MagiskHelper.apk").write_bytes(b"apk")
+            res_out = subprocess.run(
+                [sys.executable, str(CHECK_SHIPPING_PY), "--out-prod", str(out_prod)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_out.returncode, 0, "out_prod checker missed nested MagiskHelper.apk")
+
+    def test_run_hw_nightly_hardened_utf8_python_redirect_and_counts(self) -> None:
+        nightly_ps1 = TOOLS_DIR / "run_hw_nightly.ps1"
+        text = nightly_ps1.read_text(encoding="utf-8")
+        self.assertIn("$rc = -1", text)
+        self.assertIn("with open(sys.argv[1],'wb') as f:", text)
+        self.assertIn("Get-Content -Raw -Encoding UTF8 -LiteralPath $filterOut", text)
+        self.assertIn("Add-Content -Encoding UTF8 -LiteralPath $log -Value $chunk", text)
+
+        m = re.search(r"\$filters\s*=\s*@\((.*?)\n\s*\)", text, re.DOTALL)
+        self.assertIsNotNone(m, "$filters array missing in run_hw_nightly.ps1")
+        group_counts = [
+            (int(fc), int(tc))
+            for fc, tc in re.findall(r"\((\d+)\s+filters?\s*->\s*(\d+)\s+tests?\)", m.group(1))
+        ]
+        self.assertEqual(sum(fc for fc, _ in group_counts), 66)
+        self.assertEqual(sum(tc for _, tc in group_counts), 141)
+
+    def test_phase2_and_phase4_use_dynamic_adb_port_without_global_kill_server(self) -> None:
+        p2 = (REPO_ROOT / "host" / "tests" / "test_phase2_io_and_adb.cpp").read_text(encoding="utf-8")
+        p4 = (REPO_ROOT / "host" / "tests" / "test_phase4_aosp_boot.cpp").read_text(encoding="utf-8")
+        self.assertNotIn("kill-server", p2, "Phase 2 test must use ephemeral ADB port instead of global adb kill-server")
+        self.assertNotIn("kill-server", p4, "Phase 4 test must use dynamic ADB port instead of global adb kill-server")
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell key generator tests run on Windows")
+    def test_keygen_script_rejects_malformed_subject_dn(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qiv_test_d8_subj_") as td:
+            out_dir = pathlib.Path(td) / "keys"
+            for bad_subj in ("//", "/C=US/", "/C=US//O=QivPlayer", "/NotAnRdn"):
+                proc = subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(KEYGEN_PS1),
+                        "-OutDir",
+                        str(out_dir),
+                        "-Subject",
+                        bad_subj,
+                        "-WslDistro",
+                        "__QivNonexistentDistro__",
+                    ],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"Keygen must reject malformed Subject {bad_subj!r}")
+                self.assertIn("Invalid X.509 Subject DN", proc.stderr + proc.stdout)
+                self.assertFalse(out_dir.exists())
+
     def test_build_aosp16_invokes_shipping_checker_and_stages_kernel(self) -> None:
         text = BUILD_AOSP_SH.read_text(encoding="utf-8")
         self.assertIn("check_shipping_target_files.py", text)

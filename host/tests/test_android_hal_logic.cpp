@@ -3474,3 +3474,14 @@ TEST_CASE("Phase 7B.9 shipping serial log AVC scanner detects QivPlayer domain d
         "scontext=u:r:init:s0 tcontext=u:object_r:sysfs:s0 tclass=file permissive=0\n";
     REQUIRE(qiv::phase7b::find_qiv_avc_denials_in_serial_log(clean_log).empty());
 }
+
+TEST_CASE("Phase 7B.9 shipping VINTF HIDL detector catches single-quoted, double-quoted, and spaced attributes",
+          "[phase7b][shipping_vintf]") {
+    REQUIRE(qiv::phase7b::contains_hidl_vintf_entry(R"(<hal format="hidl"><name>foo</name></hal>)"));
+    REQUIRE(qiv::phase7b::contains_hidl_vintf_entry("<hal format='hidl'><name>foo</name></hal>"));
+    REQUIRE(qiv::phase7b::contains_hidl_vintf_entry("<hal format = 'HIDL'><name>foo</name></hal>"));
+    REQUIRE(qiv::phase7b::contains_hidl_vintf_entry(R"(<hal format = "hidl"><name>foo</name></hal>)"));
+    REQUIRE_FALSE(qiv::phase7b::contains_hidl_vintf_entry(R"(<hal format="aidl"><name>android.hardware.gnss</name></hal>)"));
+    REQUIRE_FALSE(qiv::phase7b::contains_hidl_vintf_entry("<hal format='aidl'><name>android.hardware.health</name></hal>"));
+    REQUIRE_FALSE(qiv::phase7b::contains_hidl_vintf_entry(""));
+}

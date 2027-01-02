@@ -8,26 +8,28 @@ or SELinux types.
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import sys
 import zipfile
 
 FORBIDDEN_PATH_TOKENS = (
-    "QivRoot",
+    "qivroot",
     "qiv_dev_root_provision",
     "init.qivplayer.devroot.rc",
     "preinstalled-packages-qivroot.xml",
-    "QivTestApk",
-    "QivVkTestApk",
-    "QivArm64GameApk",
-    "QivVk3DTestApk",
-    "QivGles32TestApk",
-    "QivPageSizeArm64Apk",
-    "QivGnssTestApk",
-    "QivHalProbeApk",
-    "QivVideoTestApk",
-    "QivRootProbe",
+    "qivtestapk",
+    "qivvktestapk",
+    "qivarm64gameapk",
+    "qivvk3dtestapk",
+    "qivgles32testapk",
+    "qivpagesizearm64apk",
+    "qivgnsstestapk",
+    "qivhalprobeapk",
+    "qivvideotestapk",
+    "qivrootprobe",
     "libqiv_ps_",
+    "magisk",
 )
 
 FORBIDDEN_EXACT_SUFFIXES = (
@@ -47,7 +49,7 @@ SEPOLICY_TARGET_FILES_SUFFIXES = (
 
 
 def _is_forbidden_path(rel_posix: str) -> str | None:
-    norm = "/" + rel_posix.lstrip("/")
+    norm = "/" + rel_posix.lstrip("/").lower()
     for token in FORBIDDEN_PATH_TOKENS:
         if token in norm:
             return f"forbidden shipping artifact token '{token}' in '{rel_posix}'"
@@ -66,8 +68,8 @@ def check_target_files_zip(zip_path: pathlib.Path) -> list[str]:
             reason = _is_forbidden_path(entry)
             if reason is not None:
                 violations.append(reason)
-            if entry.endswith(SEPOLICY_TARGET_FILES_SUFFIXES):
-                body = zf.read(entry).decode("utf-8", errors="replace")
+            if entry.lower().endswith(SEPOLICY_TARGET_FILES_SUFFIXES):
+                body = zf.read(entry).decode("utf-8", errors="replace").lower()
                 for tok in FORBIDDEN_SEPOLICY_TOKENS:
                     if tok in body:
                         violations.append(
@@ -81,52 +83,32 @@ def check_out_prod_dir(out_prod: pathlib.Path) -> list[str]:
         return [f"out_prod directory does not exist: {out_prod}"]
     violations: list[str] = []
 
-    direct_paths = (
-        "system/xbin/su",
-        "system/bin/su",
-        "system/product/app/QivRoot",
-        "product/app/QivRoot",
-        "system/system_ext/bin/qiv_dev_root_provision.sh",
-        "system_ext/bin/qiv_dev_root_provision.sh",
-        "system/system_ext/etc/init/init.qivplayer.devroot.rc",
-        "system_ext/etc/init/init.qivplayer.devroot.rc",
-        "system/product/etc/sysconfig/preinstalled-packages-qivroot.xml",
-        "product/etc/sysconfig/preinstalled-packages-qivroot.xml",
-        "system/app/QivTestApk",
-        "system/app/QivVkTestApk",
-        "system/app/QivArm64GameApk",
-        "system/app/QivVk3DTestApk",
-        "system/app/QivGles32TestApk",
-        "system/app/QivPageSizeArm64Apk",
-        "system/app/QivGnssTestApk",
-        "system/app/QivHalProbeApk",
-        "system/app/QivVideoTestApk",
-    )
-    for rel in direct_paths:
-        if (out_prod / rel).exists():
-            violations.append(f"forbidden shipping output exists: {rel}")
-
-    for lib_dir in ("system/lib64", "system/lib64/arm64"):
-        d = out_prod / lib_dir
-        if d.is_dir():
-            for match in sorted(d.glob("libqiv_ps_*.so")):
-                violations.append(
-                    f"forbidden debug page-size library exists: {match.relative_to(out_prod).as_posix()}"
-                )
-
-    sepolicy_paths = (
-        "system/system_ext/etc/selinux/system_ext_sepolicy.cil",
-        "system_ext/etc/selinux/system_ext_sepolicy.cil",
-        "system/system_ext/etc/selinux/system_ext_file_contexts",
-        "system_ext/etc/selinux/system_ext_file_contexts",
-    )
-    for rel in sepolicy_paths:
-        p = out_prod / rel
-        if p.is_file():
-            body = p.read_text(encoding="utf-8", errors="replace")
-            for tok in FORBIDDEN_SEPOLICY_TOKENS:
-                if tok in body:
-                    violations.append(f"forbidden devroot SELinux token '{tok}' in '{rel}'")
+    partition_roots = ("system", "vendor", "product", "system_ext")
+    for part in partition_roots:
+        part_dir = out_prod / part
+        if not part_dir.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(part_dir, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            cur = pathlib.Path(dirpath)
+            for name in (*dirnames, *filenames):
+                full = cur / name
+                rel_posix = full.relative_to(out_prod).as_posix()
+                reason = _is_forbidden_path(rel_posix)
+                if reason is not None:
+                    violations.append(reason)
+                if (
+                    name.lower().endswith(SEPOLICY_TARGET_FILES_SUFFIXES)
+                    and full.is_file()
+                    and not full.is_symlink()
+                ):
+                    body = full.read_text(encoding="utf-8", errors="replace").lower()
+                    for tok in FORBIDDEN_SEPOLICY_TOKENS:
+                        if tok in body:
+                            violations.append(
+                                f"forbidden devroot SELinux token '{tok}' in '{rel_posix}'"
+                            )
 
     return violations
 

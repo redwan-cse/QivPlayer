@@ -3419,25 +3419,53 @@ TEST_CASE("AngleBackend shared ANGLE Vulkan EGLDisplay stays alive when sibling 
     REQUIRE(sc_res.has_value());
     auto& swapchain = *sc_res;
 
+    class CountingBlobCache final : public qiv::gfx::IBlobCacheStore {
+    public:
+        bool put(std::span<const uint8_t>, std::span<const uint8_t>) noexcept override {
+            puts.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        }
+        size_t get(std::span<const uint8_t>, std::span<uint8_t>) noexcept override {
+            gets.fetch_add(1u, std::memory_order_relaxed);
+            return 0u;
+        }
+        std::vector<uint8_t> load_named_blob(std::string_view, size_t) noexcept override { return {}; }
+        bool save_named_blob(std::string_view, std::span<const uint8_t>) noexcept override { return true; }
+        uint64_t hit_count() const noexcept override { return 0u; }
+        uint64_t miss_count() const noexcept override { return gets.load(std::memory_order_relaxed); }
+        uint64_t put_count() const noexcept override { return puts.load(std::memory_order_relaxed); }
+        uint64_t total_bytes() const noexcept override { return 0u; }
+        uint64_t total_ops() const noexcept {
+            return gets.load(std::memory_order_relaxed) + puts.load(std::memory_order_relaxed);
+        }
+        std::atomic<uint64_t> gets{0u};
+        std::atomic<uint64_t> puts{0u};
+    };
+
+    auto shared_cache = std::make_shared<CountingBlobCache>();
+
     qiv::gfx::FramePresenter primary_presenter;
     auto primary_res = qiv::gfx::AngleBackend::create(
         swapchain.device(), &primary_presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
-        {}, {}, qiv::gfx::AngleSubBackend::Vulkan);
+        {}, shared_cache, qiv::gfx::AngleSubBackend::Vulkan);
     REQUIRE(primary_res.has_value());
     auto primary = std::move(*primary_res);
     REQUIRE(primary->is_vulkan_backend());
 
-    // Create and destroy an overlapping ANGLE Vulkan sibling in the same process (exact Phase 4 pre-pass pattern).
+    // Create and destroy an overlapping ANGLE Vulkan sibling sharing the same IBlobCacheStore.
     {
         qiv::gfx::FramePresenter sibling_presenter;
         auto sibling_res = qiv::gfx::AngleBackend::create(
             swapchain.device(), &sibling_presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
-            {}, {}, qiv::gfx::AngleSubBackend::Vulkan);
+            {}, shared_cache, qiv::gfx::AngleSubBackend::Vulkan);
         REQUIRE(sibling_res.has_value());
         REQUIRE((*sibling_res)->is_vulkan_backend());
     }
 
-    // Sibling destruction must NOT have eglTerminate()'d primary's shared EGLDisplay/VkDevice.
+    const uint64_t ops_before = shared_cache->total_ops();
+
+    // Sibling destruction must NOT have eglTerminate()'d primary's shared EGLDisplay/VkDevice
+    // nor evicted the still-referenced shared_cache from g_angle_blob_caches.
     const uint32_t cb = primary->create_color_buffer(64u, 64u, 0x1908u);
     const uint32_t surf = primary->create_window_surface(1u, 64u, 64u);
     const uint32_t ctx = primary->create_context(1u, 0u, 0x30002u);
@@ -3450,12 +3478,37 @@ TEST_CASE("AngleBackend shared ANGLE Vulkan EGLDisplay stays alive when sibling 
     {
         std::lock_guard lock(primary->angle_mutex());
         REQUIRE(primary->make_current(ctx, surf, surf, bctx, bsurf) == 0);
+        // Compile and link a unique GLSL program to trigger ANGLE's EGL blob-cache callbacks.
+        const char* vs_src =
+            "#version 300 es\n"
+            "layout(location=0) in vec2 p;\n"
+            "void main(){ gl_Position = vec4(p, 0.0, 1.0); }\n";
+        const char* fs_src =
+            "#version 300 es\n"
+            "precision mediump float;\n"
+            "out vec4 o;\n"
+            "void main(){ o = vec4(0.123, 0.456, 0.789, 1.0); }\n";
+        const GLuint vs = primary->procs().glCreateShader(0x8B31u /*GL_VERTEX_SHADER*/);
+        const GLuint fs = primary->procs().glCreateShader(0x8B30u /*GL_FRAGMENT_SHADER*/);
+        primary->procs().glShaderSource(vs, 1, &vs_src, nullptr);
+        primary->procs().glShaderSource(fs, 1, &fs_src, nullptr);
+        primary->procs().glCompileShader(vs);
+        primary->procs().glCompileShader(fs);
+        const GLuint prog = primary->procs().glCreateProgram();
+        primary->procs().glAttachShader(prog, vs);
+        primary->procs().glAttachShader(prog, fs);
+        primary->procs().glLinkProgram(prog);
+        primary->procs().glUseProgram(prog);
         primary->procs().glViewport(0, 0, 64, 64);
         primary->procs().glClearColor(0.0f, 0.8f, 1.0f, 1.0f);
         primary->procs().glClear(0x00004000u);
         primary->procs().glFinish();
+        primary->procs().glDeleteProgram(prog);
+        primary->procs().glDeleteShader(vs);
+        primary->procs().glDeleteShader(fs);
         REQUIRE(primary->make_current(0u, 0u, 0u, bctx, bsurf) == 0);
     }
+    REQUIRE(shared_cache->total_ops() > ops_before);
     REQUIRE(primary->flush_window_color_buffer(surf, ctx) == 0);
     REQUIRE(primary->post_color_buffer(cb) == 0);
     REQUIRE(primary_presenter.presented_frame_count() >= 1u);

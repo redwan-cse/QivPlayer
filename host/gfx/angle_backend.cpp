@@ -1085,18 +1085,15 @@ AngleBackend::~AngleBackend() {
         display_ = nullptr;
     }
     if (shader_cache_) {
-        {
-            std::lock_guard lock(g_angle_blob_cache_mutex);
-            std::erase_if(g_angle_blob_caches, [&](const auto& entry) {
-                return (terminated_display && entry.first == destroyed_display) ||
-                       entry.second.expired() ||
-                       entry.second.lock() == shader_cache_;
-            });
-        }
         if (t_angle_blob_cache.lock() == shader_cache_) {
             t_angle_blob_cache.reset();
         }
         shader_cache_.reset();
+        std::lock_guard lock(g_angle_blob_cache_mutex);
+        std::erase_if(g_angle_blob_caches, [&](const auto& entry) {
+            return (terminated_display && entry.first == destroyed_display) ||
+                   entry.second.expired();
+        });
     }
     if (egl_device_ != nullptr && procs_.eglReleaseDeviceANGLE != nullptr) {
         (void)procs_.eglReleaseDeviceANGLE(egl_device_);
@@ -1664,18 +1661,15 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
                 backend->display_ = nullptr;
             }
             if (backend->shader_cache_) {
-                {
-                    std::lock_guard lock(g_angle_blob_cache_mutex);
-                    std::erase_if(g_angle_blob_caches, [&](const auto& entry) {
-                        return (terminated_dead_dpy && entry.first == dead_dpy) ||
-                               entry.second.expired() ||
-                               entry.second.lock() == backend->shader_cache_;
-                    });
-                }
                 if (t_angle_blob_cache.lock() == backend->shader_cache_) {
                     t_angle_blob_cache.reset();
                 }
                 backend->shader_cache_.reset();
+                std::lock_guard lock(g_angle_blob_cache_mutex);
+                std::erase_if(g_angle_blob_caches, [&](const auto& entry) {
+                    return (terminated_dead_dpy && entry.first == dead_dpy) ||
+                           entry.second.expired();
+                });
             }
             if (backend->egl_device_ != nullptr && backend->procs_.eglReleaseDeviceANGLE != nullptr) {
                 (void)backend->procs_.eglReleaseDeviceANGLE(backend->egl_device_);

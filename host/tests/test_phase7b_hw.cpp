@@ -5668,12 +5668,15 @@ TEST_CASE(
         REQUIRE(qiv_avcs.empty());
     }
 
-    // 5. 100% AIDL vendor HAL inventory (0 HIDL VINTF entries, all QivPlayer AIDL services live).
-    const auto hidl_res = adb_shell(
-        L"sh -c 'grep -r \"format=\\\"hidl\\\"\" /vendor/etc/vintf/manifest* 2>/dev/null || true'");
-    REQUIRE(hidl_res.has_value());
-    INFO("shipping_vendor_hidl=" << hidl_res->stdout_text);
-    REQUIRE(trim_str(hidl_res->stdout_text).empty());
+    // 5. 100% AIDL vendor HAL inventory (0 HIDL VINTF manifest entries, all QivPlayer AIDL services live).
+    const auto vintf_res = adb_shell(
+        L"sh -c 'find /vendor/etc/vintf/manifest* -type f -name \"*.xml\" -exec cat {} + 2>/dev/null || true'",
+        10000u);
+    REQUIRE(vintf_res.has_value());
+    REQUIRE(vintf_res->exit_code == 0);
+    INFO("shipping_vendor_vintf_bytes=" << vintf_res->stdout_text.size());
+    REQUIRE_FALSE(trim_str(vintf_res->stdout_text).empty());
+    REQUIRE_FALSE(qiv::phase7b::contains_hidl_vintf_entry(vintf_res->stdout_text));
 
     const auto svc_res = adb_shell(L"service list", 20000u);
     REQUIRE(svc_res.has_value());
