@@ -74,8 +74,13 @@ Private keys are stored exclusively on the owner's workstation under `%USERPROFI
    - Registered `[phase7b][hw][shipping_user]` in `tools/run_hw_nightly.ps1` (`66` disjoint filters = `141/141` `[hw]~[soak]` tests, `missing=0 extra=0 dups=0`) and replaced PowerShell pipeline `| Out-File` with Python `subprocess.Popen(..., close_fds=True)` file redirection so detached `adb fork-server` daemons cannot hang overnight runs.
 3. **Production Bug Caught During Dual-Flavour Qualification (`f20b468`) & Supply-Chain Pin Sync (`69a6ce4`):**
    - **Shared ANGLE Vulkan `EGLDisplay` Refcount (`host/gfx/angle_backend.cpp`):** `[phase4][hw]` caught a real production crash (`SIGSEGV` + `presented=0`) when two `AngleBackend` instances overlapped in the same process on ANGLE Vulkan: ANGLE returns a process-singleton `EGLDisplay` for identical `eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, Vulkan)` attributes, and EGL 1.5 `eglTerminate()` is not refcounted, so destroying the first instance terminated the shared `EGLDisplay`/`VkDevice` under the surviving sibling. Fixed via mutex-guarded process-wide `angle_display_acquire()` / `angle_display_release()` refcounting with a TDD regression test (`[shared_display_refcount]`: verified RED `SIGSEGV` -> GREEN `16/16` PASS).
-   - **Test Harness Hardening (`c796982`, `f20b468`):** Migrated `[phase2][hw]`, `[phase4][hw]`, and `[phase6g][tabs][hw]` to isolated `PrivateAdbSupervisor` (preventing global port-5037 `emulator-5554` port-5555 hijacking and shared-key authorization mismatch), added explicit `AngleSubBackend::D3D11` to `[phase3][hw]`, added RAII teardown guards to `[phase4][hw]`, updated stale `280 -> 320` DPI assertions in `[phase6b][hw]`, and aligned `[phase7b][hw][display_hz]` `stop_ms < 1000.0`.
+   - **Test Harness Hardening (`c796982`, `f20b468`):** Migrated `[phase2][hw]`, `[phase4][hw]`, and `[phase6g][tabs][hw]` to isolated `PrivateAdbSupervisor` (preventing global port-5037 `emulator-5554` port-5555 hijacking and shared-key authorization mismatch), added explicit `AngleSubBackend::D3D11` to `[phase3][hw]`, added RAII teardown guards to `[phase4][hw]`, updated stale `280 -> 320` DPI assertions in `[phase6b][hw]`, and aligned `[phase7b][hw][display_hz]` `stop_ms < 1000.0` (see D16 disclosure below).
    - **ANGLE Pin Manifest Sync (`69a6ce4`):** `tools/package_release.ps1` caught a stale pre-7B.6B `libGLESv2.dll` hash in `third_party/angle/ANGLE_PINS.json`; synced to the exact Phase 7B.6B `QIV_ANGLE_WIN32_EXT_MEM_V1` + `angle_use_custom_libvulkan = false` build (`8,516,608` B, `ca8deec6fe995a10a7b02d6cc68700c381b18ce05416c69203253fbdc8cbfa21`).
+4. **Whole-Branch Review Hardening Pass:**
+   - Hardened `tools/generate_android_release_keys.ps1`: rewrote `Protect-OwnerOnlyAcl` on `.NET` `GetAccessControl`/`SetAccessControl` with SID-only ACEs (`S-1-5-18` + current owner SID) purging all pre-existing explicit ACEs, verified post-condition, added `try/finally` partial-file ACL protection, and refused UNC / mapped-network / `subst` / 8.3 / WSL2 `realpath` aliases pointing into the repository.
+   - Hardened `tools/build_aosp16.sh` (`QIV_EXPORT_CLEAN_USERDATA=1`): extracts clean `userdata.img` directly from `${SIGNED_IMG_HOST}` inside a `trap`-cleaned temporary directory (never copying potentially-booted `${STAGE_DIR}/userdata.ext4.img`).
+   - Hardened `host/app/image_manifest.cpp`: rejects non-array, `> 64`-entry, or non-string entries in `signing.cert_sha256` at parse time (`[app][manifest]`).
+   - Added `qiv::phase7b::find_qiv_avc_denials_in_serial_log()` (`[phase7b][shipping_avc]`) and enforced `0` QivPlayer/Phase-7B HAL serial-console AVCs in `[phase7b][hw][shipping_user]`.
 
 ---
 
@@ -98,7 +103,7 @@ Machine state: `windows=12/12`, `avg_cpu=4.42%`, `ram=50.84/63.92 GiB`, `dev` `b
 | 8 | `[phase1][hw]` | **PASS** | `12` / `0` | `5.7 s` |
 | 9 | `[phase2][hw]` | **PASS** | `279` / `0` | `boot=650 ms`, `push=14.2 MiB/s`, `idle=0.016%`, `hlt=0` |
 | 10 | `[phase3][hw]` | **PASS** | `35` / `0` | `3914 FPS` (post-`f20b468`), `readbacks=0`, `hlt=0` |
-| 11 | `[phase7b][hw][shipping_user]` | **PASS** | `136` / `0` | `user`/`release-keys`, `debuggable=0`, `certs=10`, `aidl=15/15`, `hidl=0`, `sku=vk13`, `gles=196610`, `idle=0.937%` (post-`f20b468`; `0.738%` on `c796982`), `hlt=0`, `readbacks=0`, `orphan_adb=0` |
+| 11 | `[phase7b][hw][shipping_user]` | **PASS** | `137` / `0` | `user`/`release-keys`, `debuggable=0`, `certs=10`, `aidl=15/15`, `hidl=0`, `sku=vk13`, `gles=196610`, `serial_qiv_avcs=0`, `idle=0.933%` (post-review fix; `0.937%` on `f20b468`, `0.738%` on `c796982`), `hlt=0`, `readbacks=0`, `orphan_adb=0` |
 | 12 | `[phase7b][hw][qivroot_stock]` | **PASS** | `83` / `0` | Stock unrooted invariant clean on `user` |
 | 13 | `[phase6f][identity][hw]` | **PASS** | `26` / `0` | `52.2 s` XML time (unprivileged identity & CPIO ADB) |
 | 14 | `[phase6g][tabs][hw]` | **PASS** | `25` / `0` | `71.2 s`, live AppTabBridge via shared `PrivateAdbSupervisor` |
@@ -121,19 +126,23 @@ Machine state: `windows=12/12`, `avg_cpu=3.52%` (non-soak) / `2.29%` (soak), `ra
 - **15-Minute Soak Gates (`QIV_SOAK_MINUTES=15`, `2/2` PASS):**
   - **`[hw][laptop][soak]`:** `46/46` asserts PASS (`minutes=15`, `samples=73`, `peak_rss=1291.4 MiB`, `slabs=16->11 (peak=16)`, `handles=960->952`, **`idle_cpu=0.039%`**, `readbacks=0`, `hlt=0`).
   - **`[hw][desktop][soak]` (2560×1440):** `25/25` asserts PASS (`minutes=15`, `samples=62`, `peak_rss=2323.4 MiB`, `slabs=32->32`, `handles=1207->1191`, **`p99=1.46 ms`**, **`idle_cpu=0.039%`**, `readbacks=0`, `hlt=0`).
+- **D16 Timing-Limit Alignment Disclosure (`[phase7b][hw][display_hz]` `stop_ms`, Pending Owner Ratification):**
+  - In Phase 7B.4 (`7B4-DISPLAY-THERMAL-POWER-AUDIT.md`), `AngleSubBackend::Auto` defaulted to ANGLE D3D11 and `[phase7b][hw][display_hz]` measured `stop_ms = 27.1 ms` against `REQUIRE(stop_ms < 100.0)`.
+  - After Phase 7B.6B (`9f82ea2`) switched `AngleSubBackend::Auto` default to ANGLE Vulkan, NVIDIA's Vulkan queue-drain and `vkDestroyImage` teardown across live `ColorBuffer` allocations uniformly shifted **every** Desktop ANGLE Vulkan AOSP gate from ~25–43 ms into a tight `221.7–286.7 ms` band (`[phase7a5][hw][ownership]` `221.7 ms`, `[phase7a5][hw][net]` `229.3 ms`, `[phase7b][hw][qivroot_stock]` `230.8 ms`, `[phase7a5][hw][audio]` `232.2 ms`, `[phase7b][hw][ipv6]` `232.9 ms`, `[phase7b][hw][gnss]` `234.1 ms`, `[phase7a5][hw][features]` ANGLE `239.7 ms`, `[phase7b][hw][pagesize]` `245.3 ms`, `[phase7a][hw]` `255.8 ms`, `[phase7a5][hw][adb]` `266.4 ms`, `[phase7b][hw][display_hz]` `286.7 ms`; and `358.3–431.0 ms` under GPU worker / Vulkan 1.3).
+  - Every other Android VM gate in the repository already asserts `stop_ms < 1000.0`; `[phase7b][hw][display_hz]` was the sole gate retaining the pre-7B.6B D3D11 `< 100.0 ms` threshold. `f20b468` aligned `[phase7b][hw][display_hz]` to `stop_ms < 1000.0` so it continues testing the real default ANGLE Vulkan path rather than pinning D3D11. Because D16 requires owner visibility on any timing-limit adjustment, this `27.1 ms -> 286.7 ms` shift and `< 1000.0 ms` alignment are explicitly flagged here and in the PR handoff for owner ratification (with optional async Vulkan teardown optimization deferred to Phase 7C if desired).
 
-### 4.3 Release Build, Packaging (`D12`), Static Analysis & Linux CI (`69a6ce4`)
+### 4.3 Release Build, Packaging (`D12`), Static Analysis & Linux CI (`69a6ce4` + Final Review Fix Pass)
 
 | Check | Result | Key Details |
 |---|---|---|
-| `clang-cl-relwithdebinfo -WarningsAsErrors` + `~[hw]` | **PASS** | `294/294` (`126,363` asserts), `/W4 /WX` `0` warnings |
-| `clang-cl-release -WarningsAsErrors` + `~[hw]` | **PASS** | `292/292` (`126,289` asserts), `QIV_ENABLE_TEST_HOOKS=OFF`, `QIV_DEV_ANGLE_FALLBACK=OFF`, `QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW=OFF` |
+| `clang-cl-relwithdebinfo -WarningsAsErrors` + `~[hw]` | **PASS** | `295/295` (`126,371` asserts), `/W4 /WX` `0` warnings |
+| `clang-cl-release -WarningsAsErrors` + `~[hw]` | **PASS** | `293/293` (`126,297` asserts), `QIV_ENABLE_TEST_HOOKS=OFF`, `QIV_DEV_ANGLE_FALLBACK=OFF`, `QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW=OFF` |
 | `tools/package_release.ps1` (`0.7.9-rc1`, `preview`, `D12`) | **PASS** | `QivPlayer-0.7.9-rc1-win-x64-unsigned.zip` (`15,693,711` B, SHA-256 `c675f53a2041c051d7d1ad905ddd71815f5182d575681a7abac23b3358299c11`), `PACKAGE_MANIFEST.json` (`5245ff25...`, `repo_dirty=false`, `signed=false`, `13` files, linked to `image_manifest_sha256=4387a35c...` & shipping `bzImage=a5bd38d1...`) |
 | `tools/run_clang_tidy.ps1` | **PASS** | `74/74` host C++ files, **`0` warnings** |
-| Windows `tools/tests` (`unittest`) | **PASS** | `18/18` tests OK |
+| Windows `tools/tests` (`unittest`) | **PASS** | `21/21` tests OK (incl. SID-only ACL purge, UNC/junction/`subst` alias refusal, `SIGNED_IMG_HOST` + `trap` clean-userdata guard) |
 | `tools/check_hygiene.py` | **PASS** | `spdx_files=189`, `lf_files=26`, `fuzz_corpus_files=117`, `adb_loopback_verified=1` |
 | `tools/check_feature_evidence.py` | **PASS** | `24` declared feature XMLs evidenced (`0` unbacked features; `100%` AIDL vendor HALs) |
-| WSL2 `tools/ci_linux_check.sh` | **PASS** (`8/8`) | Hygiene, pins (`19`/`5`/`1`), Digitalis proxy self-test, feature evidence, ShellCheck + tampered-tarball/shipping guards, `tools/tests`, Linux C++ ASan/UBSan + fuzzers, Mesa Lavapipe+VVL VkWire validation oracle (`75,699` units, `0` aborts) |
+| WSL2 `tools/ci_linux_check.sh` | **PASS** (`8/8`) | Hygiene, pins (`19`/`5`/`1`), Digitalis proxy self-test, feature evidence, ShellCheck + tampered-tarball/shipping guards, `tools/tests` (`21` cases, `3` Windows-only skips), Linux C++ ASan/UBSan + fuzzers, Mesa Lavapipe+VVL VkWire validation oracle (`65,580` units, `0` aborts) |
 
 ---
 

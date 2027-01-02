@@ -294,4 +294,49 @@ TEST_CASE(
         REQUIRE(parsed.has_value());
         REQUIRE_FALSE(validate_owner_signed_shipping_manifest(*parsed).has_value());
     }
+
+    // Reject non-string elements or non-array types in signing.cert_sha256 at parse time.
+    const std::string non_string_num = make_shipping_json(
+        "shipping",
+        "qivplayer_x86_64-bp4a-user",
+        false,
+        "shipping",
+        "owner-release-keys",
+        std::format("\"{}\", 123", cert_a));
+    REQUIRE_FALSE(parse_image_manifest(non_string_num).has_value());
+
+    const std::string non_string_null = make_shipping_json(
+        "shipping",
+        "qivplayer_x86_64-bp4a-user",
+        false,
+        "shipping",
+        "owner-release-keys",
+        std::format("\"{}\", null", cert_a));
+    REQUIRE_FALSE(parse_image_manifest(non_string_null).has_value());
+
+    const std::string non_array_certs = std::format(
+        "{{\n"
+        "  \"schema\": 1,\n"
+        "  \"repo_commit\": \"{}\",\n"
+        "  \"repo_dirty\": false,\n"
+        "  \"flavour\": \"shipping\",\n"
+        "  \"lunch_target\": \"qivplayer_x86_64-bp4a-user\",\n"
+        "  \"kernel\": {{ \"version\": \"6.1.193\", \"flavour\": \"shipping\" }},\n"
+        "  \"signing\": {{ \"kind\": \"owner-release-keys\", \"cert_sha256\": \"{}\", \"verified_boot\": \"off\" }},\n"
+        "  \"abi\": {{\n"
+        "    \"asg\": {},\n"
+        "    \"vk_wire\": {},\n"
+        "    \"vk_opcode_hash\": \"0x{:016x}\",\n"
+        "    \"gralloc_handle_ints\": {},\n"
+        "    \"render_control_sha256\": \"{}\"\n"
+        "  }}\n"
+        "}}\n",
+        kCommit,
+        cert_a,
+        host.asg,
+        host.vk_wire,
+        host.vk_opcode_hash,
+        host.gralloc_handle_ints,
+        host.render_control_sha256);
+    REQUIRE_FALSE(parse_image_manifest(non_array_certs).has_value());
 }

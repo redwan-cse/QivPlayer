@@ -3446,3 +3446,31 @@ TEST_CASE("Phase 7B.6B Guest EGL/GLES 3.2: MSAA configs, honest version ceiling,
     REQUIRE(gles.find("format_adreno_gl_version") != std::string::npos);
     REQUIRE(gles.find("m.samples") != std::string::npos);
 }
+
+TEST_CASE("Phase 7B.9 shipping serial log AVC scanner detects QivPlayer domain denials", "[phase7b][shipping_avc]") {
+    const std::string_view sample_log =
+        "[    1.200] init: starting service 'vendor.qiv.gnss'...\r\n"
+        "[    2.345] type=1400 audit(0.0:12): avc:  denied  { read } for comm=\"qiv_gnss\" "
+        "scontext=u:r:hal_gnss_default:s0 tcontext=u:object_r:qiv_gnss_device:s0 tclass=chr_file permissive=0\r\n"
+        "[    3.456] type=1400 audit(0.0:13): avc: denied { open } for comm=\"vendor_qiv_audio\" "
+        "scontext=u:r:vendor_qiv_hal:s0 tcontext=u:object_r:device:s0 tclass=chr_file permissive=0\n"
+        "[    4.567] type=1400 audit(0.0:14): avc:  denied  { write } for comm=\"unrelated_daemon\" "
+        "scontext=u:r:init:s0 tcontext=u:object_r:sysfs:s0 tclass=file permissive=0\n"
+        "[    5.678] type=1400 audit(0.0:15): avc:  granted  { read } for comm=\"qiv_gnss\" "
+        "scontext=u:r:hal_gnss_default:s0 tcontext=u:object_r:qiv_gnss_device:s0 tclass=chr_file\n"
+        "[    6.789] type=1400 audit(0.0:16): avc:  denied  { ioctl } for comm=\"composer\" "
+        "scontext=u:r:hal_graphics_composer_default:s0 tcontext=u:object_r:qiv_asg_device:s0 tclass=chr_file permissive=0\n";
+
+    const auto denials = qiv::phase7b::find_qiv_avc_denials_in_serial_log(sample_log);
+    REQUIRE(denials.size() == 3u);
+    REQUIRE(denials[0].find("hal_gnss_default") != std::string::npos);
+    REQUIRE(denials[1].find("vendor_qiv_hal") != std::string::npos);
+    REQUIRE(denials[2].find("hal_graphics_composer_default") != std::string::npos);
+
+    const std::string_view clean_log =
+        "[    0.100] Linux version 6.1.193\n"
+        "[    1.500] init: starting service 'vendor.qiv.health'\n"
+        "[    2.500] type=1400 audit(0.0:20): avc:  denied  { read } for comm=\"foo\" "
+        "scontext=u:r:init:s0 tcontext=u:object_r:sysfs:s0 tclass=file permissive=0\n";
+    REQUIRE(qiv::phase7b::find_qiv_avc_denials_in_serial_log(clean_log).empty());
+}

@@ -455,13 +455,19 @@ std::expected<ImageManifest, std::string> parse_image_manifest(std::string_view 
             sk_v != nullptr && sk_v->kind == JsonValue::Kind::String) {
             out.signing_kind = sk_v->str_val;
         }
-        if (const JsonValue* certs_v = find_field(*signing_v, "cert_sha256");
-            certs_v != nullptr && certs_v->kind == JsonValue::Kind::Array) {
+        if (const JsonValue* certs_v = find_field(*signing_v, "cert_sha256"); certs_v != nullptr) {
+            if (certs_v->kind != JsonValue::Kind::Array) {
+                return std::unexpected("IMAGE_MANIFEST.json field 'signing.cert_sha256' must be an array.");
+            }
+            if (certs_v->arr_val.size() > 64u) {
+                return std::unexpected("IMAGE_MANIFEST.json field 'signing.cert_sha256' exceeds maximum entry count.");
+            }
             out.signing_cert_sha256.reserve(certs_v->arr_val.size());
             for (const auto& item : certs_v->arr_val) {
-                if (item.kind == JsonValue::Kind::String) {
-                    out.signing_cert_sha256.push_back(to_lower_ascii(item.str_val));
+                if (item.kind != JsonValue::Kind::String) {
+                    return std::unexpected("IMAGE_MANIFEST.json field 'signing.cert_sha256' must contain only strings.");
                 }
+                out.signing_cert_sha256.push_back(to_lower_ascii(item.str_val));
             }
         }
     }

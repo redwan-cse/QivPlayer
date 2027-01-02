@@ -27,30 +27,88 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-function Assert-SafeExternalKeyDirectory {
+function Resolve-SubstDrivePath {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$TargetPath,
-
-        [Parameter(Mandatory = $true)]
-        [string]$RepoRoot
+        [string]$FullPath
     )
 
-    if ([string]::IsNullOrWhiteSpace($TargetPath)) {
-        throw 'OutDir must not be empty.'
+    $substMap = @{}
+    $substLines = & subst.exe 2>$null
+    if ($LASTEXITCODE -eq 0 -and $null -ne $substLines) {
+        foreach ($line in @($substLines)) {
+            if ($line -match '^([A-Za-z]):\\:\s*=>\s*(.+)$') {
+                $substMap[$Matches[1].ToUpperInvariant()] = $Matches[2].Trim().TrimEnd('\', '/')
+            }
+        }
     }
 
-    $combined = if ([System.IO.Path]::IsPathRooted($TargetPath)) {
-        $TargetPath
+    $current = $FullPath
+    for ($hop = 0; $hop -lt 8; $hop++) {
+        if ($current -match '^([A-Za-z]):(.*)$') {
+            $drv = $Matches[1].ToUpperInvariant()
+            $rest = $Matches[2]
+            if ($substMap.ContainsKey($drv)) {
+                $base = $substMap[$drv]
+                if ([string]::IsNullOrEmpty($rest) -or $rest -eq '\') {
+                    $current = $base
+                }
+                else {
+                    $current = $base + '\' + $rest.TrimStart('\', '/')
+                }
+                $current = [System.IO.Path]::GetFullPath($current).TrimEnd('\', '/')
+                continue
+            }
+        }
+        break
     }
-    else {
-        Join-Path (Get-Location).Path $TargetPath
-    }
-    $fullTarget = [System.IO.Path]::GetFullPath($combined).TrimEnd('\', '/')
-    $fullRepo = [System.IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/')
+    return $current
+}
 
-    # Reject any existing symlink/junction/reparse-point component along the path chain.
-    $probe = $fullTarget
+function Expand-LongExistingPrefix {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FullPath
+    )
+
+    $fso = New-Object -ComObject Scripting.FileSystemObject
+    $probe = $FullPath
+    $suffix = New-Object System.Collections.Generic.List[string]
+    while (-not [string]::IsNullOrEmpty($probe)) {
+        if (Test-Path -LiteralPath $probe) {
+            if ([System.IO.Directory]::Exists($probe)) {
+                $longBase = $fso.GetFolder($probe).Path.TrimEnd('\', '/')
+            }
+            elseif ([System.IO.File]::Exists($probe)) {
+                $longBase = $fso.GetFile($probe).Path.TrimEnd('\', '/')
+            }
+            else {
+                $longBase = $probe.TrimEnd('\', '/')
+            }
+            $result = $longBase
+            for ($i = $suffix.Count - 1; $i -ge 0; $i--) {
+                $result = Join-Path $result $suffix[$i]
+            }
+            return $result.TrimEnd('\', '/')
+        }
+        $leaf = Split-Path -Path $probe -Leaf
+        $parent = Split-Path -Path $probe -Parent
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $probe) {
+            break
+        }
+        $suffix.Add($leaf)
+        $probe = $parent
+    }
+    return $FullPath.TrimEnd('\', '/')
+}
+
+function Assert-NoReparsePointsInChain {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PathToCheck
+    )
+
+    $probe = $PathToCheck
     while (-not [string]::IsNullOrEmpty($probe)) {
         if (Test-Path -LiteralPath $probe) {
             $item = Get-Item -LiteralPath $probe -Force
@@ -64,14 +122,124 @@ function Assert-SafeExternalKeyDirectory {
         }
         $probe = $parent
     }
+}
 
-    $repoPrefix = $fullRepo + [System.IO.Path]::DirectorySeparatorChar
-    if ($fullTarget.Equals($fullRepo, [System.StringComparison]::OrdinalIgnoreCase) -or
-        $fullTarget.StartsWith($repoPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Refusing to store D8 Android release keys inside the Git repository: $fullTarget"
+function Assert-SafeExternalKeyDirectory {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$TargetPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot
+    )
+
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) {
+        throw 'OutDir must not be empty.'
     }
 
-    return $fullTarget
+    if ($TargetPath -match '^(?:\\\\|//)') {
+        throw "Refusing UNC or extended device path for D8 release keys: $TargetPath"
+    }
+
+    $combined = if ([System.IO.Path]::IsPathRooted($TargetPath)) {
+        $TargetPath
+    }
+    else {
+        Join-Path (Get-Location).Path $TargetPath
+    }
+    $fullTarget = [System.IO.Path]::GetFullPath($combined).TrimEnd('\', '/')
+    if ($fullTarget -match '^\\\\' -or $fullTarget -notmatch '^([A-Za-z]):(?:\\|$)') {
+        throw "Refusing non-local or UNC path for D8 release keys: $fullTarget"
+    }
+
+    $driveLetter = $Matches[1].ToUpperInvariant()
+    $driveInfo = New-Object System.IO.DriveInfo($driveLetter)
+    if ($driveInfo.DriveType -eq [System.IO.DriveType]::Network) {
+        throw "Refusing mapped network drive for D8 release keys: $fullTarget"
+    }
+
+    Assert-NoReparsePointsInChain -PathToCheck $fullTarget
+
+    $canonicalTarget = Expand-LongExistingPrefix -FullPath (Resolve-SubstDrivePath -FullPath $fullTarget)
+    Assert-NoReparsePointsInChain -PathToCheck $canonicalTarget
+
+    $fullRepo = [System.IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/')
+    $canonicalRepo = Expand-LongExistingPrefix -FullPath (Resolve-SubstDrivePath -FullPath $fullRepo)
+
+    $repoPrefix = $canonicalRepo + [System.IO.Path]::DirectorySeparatorChar
+    if ($canonicalTarget.Equals($canonicalRepo, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $canonicalTarget.StartsWith($repoPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to store D8 Android release keys inside the Git repository: $canonicalTarget"
+    }
+
+    return $canonicalTarget
+}
+
+function Set-StrictOwnerOnlyAclForItem {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ItemPath,
+
+        [Parameter(Mandatory = $true)]
+        [bool]$IsDirectory,
+
+        [Parameter(Mandatory = $true)]
+        [System.Security.Principal.SecurityIdentifier]$SystemSid,
+
+        [Parameter(Mandatory = $true)]
+        [System.Security.Principal.SecurityIdentifier]$OwnerSid
+    )
+
+    $accessSection = [System.Security.AccessControl.AccessControlSections]::Access
+    $acl = if ($IsDirectory) {
+        [System.IO.Directory]::GetAccessControl($ItemPath, $accessSection)
+    }
+    else {
+        [System.IO.File]::GetAccessControl($ItemPath, $accessSection)
+    }
+
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($existingRule in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
+        $acl.PurgeAccessRules($existingRule.IdentityReference)
+    }
+
+    $inhFlags = if ($IsDirectory) {
+        [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+        [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    }
+    else {
+        [System.Security.AccessControl.InheritanceFlags]::None
+    }
+    $propFlags = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $full = [System.Security.AccessControl.FileSystemRights]::FullControl
+
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($SystemSid, $full, $inhFlags, $propFlags, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($OwnerSid, $full, $inhFlags, $propFlags, $allow)))
+
+    if ($IsDirectory) {
+        [System.IO.Directory]::SetAccessControl($ItemPath, $acl)
+    }
+    else {
+        [System.IO.File]::SetAccessControl($ItemPath, $acl)
+    }
+
+    # Verify post-condition: strictly protected DACL containing only S-1-5-18 and the current owner SID.
+    $verified = if ($IsDirectory) {
+        [System.IO.Directory]::GetAccessControl($ItemPath, $accessSection)
+    }
+    else {
+        [System.IO.File]::GetAccessControl($ItemPath, $accessSection)
+    }
+    if (-not $verified.AreAccessRulesProtected) {
+        throw "ACL inheritance remained enabled after hardening: $ItemPath"
+    }
+    $allowedSids = @($SystemSid.Value, $OwnerSid.Value)
+    foreach ($rule in @($verified.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
+        if ($rule.IsInherited -or $rule.AccessControlType -ne $allow -or ($allowedSids -notcontains $rule.IdentityReference.Value)) {
+            throw "Unexpected ACE remained after owner-only ACL hardening on '$ItemPath': $($rule.IdentityReference.Value)"
+        }
+    }
 }
 
 function Protect-OwnerOnlyAcl {
@@ -79,39 +247,20 @@ function Protect-OwnerOnlyAcl {
         [Parameter(Mandatory = $true)]
         [string]$Path,
 
-        [Parameter(Mandatory = $true)]
-        [string]$OwnerIdentity,
-
         [switch]$Recursive
     )
 
-    $dirArgs = @(
-        $Path,
-        '/inheritance:r',
-        '/grant:r',
-        'SYSTEM:(OI)(CI)F',
-        "${OwnerIdentity}:(OI)(CI)F"
-    )
-    $output = & icacls.exe @dirArgs 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "icacls failed for directory '$Path' (exit=$LASTEXITCODE): $($output -join ' ')"
+    $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $ownerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    if ($null -eq $ownerSid) {
+        throw 'Unable to resolve current Windows user SID for owner-only ACL hardening.'
     }
 
+    Set-StrictOwnerOnlyAclForItem -ItemPath $Path -IsDirectory $true -SystemSid $systemSid -OwnerSid $ownerSid
+
     if ($Recursive) {
-        # Apply explicit file-level ACEs without (OI)(CI) inheritance flags; icacls /T with (OI)(CI)
-        # leaves regular files with an empty DACL on NTFS (unreadable in both Windows and WSL2).
         Get-ChildItem -LiteralPath $Path -File -Force | ForEach-Object {
-            $fileArgs = @(
-                $_.FullName,
-                '/inheritance:r',
-                '/grant:r',
-                'SYSTEM:F',
-                "${OwnerIdentity}:F"
-            )
-            $fOut = & icacls.exe @fileArgs 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                throw "icacls failed for file '$($_.FullName)' (exit=$LASTEXITCODE): $($fOut -join ' ')"
-            }
+            Set-StrictOwnerOnlyAclForItem -ItemPath $_.FullName -IsDirectory $false -SystemSid $systemSid -OwnerSid $ownerSid
         }
     }
 }
@@ -156,8 +305,7 @@ if (Test-Path -LiteralPath $resolvedOut) {
 }
 
 New-Item -ItemType Directory -Force -Path $resolvedOut | Out-Null
-$ownerIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-Protect-OwnerOnlyAcl -Path $resolvedOut -OwnerIdentity $ownerIdentity
+Protect-OwnerOnlyAcl -Path $resolvedOut
 
 $winForward = $resolvedOut.Replace('\', '/')
 $wslOut = (& wsl.exe -d $WslDistro --exec wslpath -u $winForward 2>&1)
@@ -169,11 +317,25 @@ if ([string]::IsNullOrWhiteSpace($wslOutStr)) {
     throw 'WSL wslpath returned an empty path.'
 }
 
+$wslRepo = (& wsl.exe -d $WslDistro --exec wslpath -u ($repoRoot.Replace('\', '/')) 2>&1)
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed translating RepoRoot to WSL path (exit=$LASTEXITCODE): $($wslRepo -join ' ')"
+}
+$wslRepoStr = ($wslRepo | Out-String).Trim()
+if ([string]::IsNullOrWhiteSpace($wslRepoStr)) {
+    throw 'WSL wslpath returned an empty repo path.'
+}
+
 $bashScript = @'
 set -euo pipefail
 umask 077
-OUT_DIR="$1"
+OUT_DIR="$(realpath -m "$1")"
 SUBJ_BASE="$2"
+REPO_DIR="$(realpath -m "$3")"
+if [[ "${OUT_DIR}" == "${REPO_DIR}" || "${OUT_DIR}" == "${REPO_DIR}/"* ]]; then
+    echo "Refusing to store D8 Android release keys inside the Git repository (WSL canonical): ${OUT_DIR}" >&2
+    exit 1
+fi
 TMP_DIR="$(mktemp -d /tmp/qiv_d8_keygen_XXXXXX)"
 chmod 700 "${TMP_DIR}"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -203,7 +365,7 @@ try {
         throw "Failed translating temporary keygen script path (exit=$LASTEXITCODE): $($wslScriptRaw -join ' ')"
     }
     $wslScriptPath = ($wslScriptRaw | Out-String).Trim()
-    $bashOut = & wsl.exe -d $WslDistro --exec bash $wslScriptPath $wslOutStr $Subject 2>&1
+    $bashOut = & wsl.exe -d $WslDistro --exec bash $wslScriptPath $wslOutStr $Subject $wslRepoStr 2>&1
     $bashRc = $LASTEXITCODE
     if ($bashRc -ne 0) {
         throw "OpenSSL release key generation failed inside WSL2 (exit=$bashRc): $($bashOut -join ' ')"
@@ -213,9 +375,10 @@ finally {
     if (Test-Path -LiteralPath $tmpScriptWin) {
         Remove-Item -LiteralPath $tmpScriptWin -Force -ErrorAction SilentlyContinue
     }
+    if (Test-Path -LiteralPath $resolvedOut) {
+        Protect-OwnerOnlyAcl -Path $resolvedOut -Recursive
+    }
 }
-
-Protect-OwnerOnlyAcl -Path $resolvedOut -OwnerIdentity $ownerIdentity -Recursive
 
 $expectedFiles = @('apex_payload.pem')
 foreach ($stem in $requiredStems) {

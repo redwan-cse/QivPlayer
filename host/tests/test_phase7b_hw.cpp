@@ -5660,6 +5660,12 @@ TEST_CASE(
     {
         std::lock_guard lock(serial_mu);
         REQUIRE(serial_log.find("permissive=1") == std::string::npos);
+        const auto qiv_avcs = qiv::phase7b::find_qiv_avc_denials_in_serial_log(serial_log);
+        INFO("shipping_serial_qiv_avc_count=" << qiv_avcs.size());
+        if (!qiv_avcs.empty()) {
+            INFO("first_shipping_serial_qiv_avc=" << qiv_avcs.front());
+        }
+        REQUIRE(qiv_avcs.empty());
     }
 
     // 5. 100% AIDL vendor HAL inventory (0 HIDL VINTF entries, all QivPlayer AIDL services live).

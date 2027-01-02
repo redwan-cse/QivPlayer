@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace qiv::phase7b {
 
@@ -176,6 +177,60 @@ namespace detail {
         scan = t1 + 1u;
     }
     return {};
+}
+
+/// Scans a guest serial console log for SELinux `avc: denied` (or `avc:  denied`) lines
+/// mentioning QivPlayer or Phase 7B vendor HAL domains/types.
+[[nodiscard]] inline std::vector<std::string> find_qiv_avc_denials_in_serial_log(std::string_view serial_log) {
+    static constexpr std::string_view kDomainTokens[] = {
+        "qiv_",
+        "vendor_qiv_",
+        "hal_gnss",
+        "hal_health",
+        "hal_thermal",
+        "hal_power",
+        "hal_memtrack",
+        "hal_graphics",
+        "hal_camera",
+        "hal_audio",
+        "hal_sensors",
+        "berberis",
+    };
+
+    std::vector<std::string> hits;
+    size_t start = 0u;
+    while (start <= serial_log.size()) {
+        const size_t nl = serial_log.find('\n', start);
+        std::string_view line =
+            (nl == std::string_view::npos) ? serial_log.substr(start) : serial_log.substr(start, nl - start);
+        while (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1u);
+        }
+        if (const size_t avc_pos = line.find("avc:"); avc_pos != std::string_view::npos) {
+            size_t p = avc_pos + 4u;
+            while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) {
+                ++p;
+            }
+            if (p > avc_pos + 4u && line.substr(p).starts_with("denied")) {
+                const size_t after = p + 6u;
+                const bool word_end =
+                    (after == line.size()) || (line[after] == ' ' || line[after] == '\t' || line[after] == '{');
+                if (word_end) {
+                    for (const auto tok : kDomainTokens) {
+                        if (line.find(tok) != std::string_view::npos) {
+                            hits.emplace_back(line);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        start = nl + 1u;
+    }
+    return hits;
 }
 
 } // namespace qiv::phase7b

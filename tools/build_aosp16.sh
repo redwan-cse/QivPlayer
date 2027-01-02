@@ -745,14 +745,27 @@ PYEOF
         --verified-boot "off"
     if [[ "${QIV_EXPORT_CLEAN_USERDATA:-0}" == "1" ]]; then
         echo "[QivPlayer AOSP Build] Exporting clean unbooted userdata.clean.ext4.img to ${STAGE_DIR}..."
-        if [[ -f "${OUT_PROD}/userdata.img" ]]; then
-            bash "${REPO_ROOT}/tools/export_clean_userdata.sh" --aosp-out "${OUT_PROD}" "${STAGE_DIR}"
-        elif [[ -f "${STAGE_DIR}/userdata.ext4.img" ]]; then
+        (
             SHIP_UD_TMP="$(mktemp -d /tmp/qiv_ship_ud_export_XXXXXX)"
-            cp -f "${STAGE_DIR}/userdata.ext4.img" "${SHIP_UD_TMP}/userdata.img"
-            bash "${REPO_ROOT}/tools/export_clean_userdata.sh" --aosp-out "${SHIP_UD_TMP}" "${STAGE_DIR}"
-            rm -rf "${SHIP_UD_TMP}"
-        fi
+            trap 'rm -rf "${SHIP_UD_TMP}"' EXIT
+            if python3 - "${SIGNED_IMG_HOST}" "${SHIP_UD_TMP}/userdata.img" <<'PYEOF'
+import pathlib, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    if "userdata.img" not in zf.namelist():
+        raise SystemExit(1)
+    with zf.open("userdata.img", "r") as r, pathlib.Path(sys.argv[2]).open("wb") as w:
+        while chunk := r.read(4 * 1024 * 1024):
+            w.write(chunk)
+PYEOF
+            then
+                bash "${REPO_ROOT}/tools/export_clean_userdata.sh" --aosp-out "${SHIP_UD_TMP}" "${STAGE_DIR}"
+            elif [[ -f "${OUT_PROD}/userdata.img" ]]; then
+                bash "${REPO_ROOT}/tools/export_clean_userdata.sh" --aosp-out "${OUT_PROD}" "${STAGE_DIR}"
+            else
+                echo "[QivPlayer AOSP Build] ERROR: clean userdata.img not found in ${SIGNED_IMG_HOST} or ${OUT_PROD}." >&2
+                exit 1
+            fi
+        )
     fi
     echo "[QivPlayer AOSP Build] Shipping signing complete (label=${QIV_SIGNING_LABEL}). Staged artifacts:"
     ls -lh "${STAGE_DIR}"

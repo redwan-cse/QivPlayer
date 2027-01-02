@@ -128,6 +128,217 @@ class ShippingPreflightTests(unittest.TestCase):
         self.assertIn('cp -f "${REAL_KERNEL_DIR}/bzImage" "${STAGE_DIR}/bzImage"', text)
         self.assertIn('cp -f "${REAL_KERNEL_DIR}/kernel.config" "${STAGE_DIR}/kernel.config"', text)
 
+    def test_build_aosp16_shipping_clean_userdata_extracts_from_signed_zip_with_trap(self) -> None:
+        text = BUILD_AOSP_SH.read_text(encoding="utf-8")
+        marker = 'if [[ "${QIV_EXPORT_CLEAN_USERDATA:-0}" == "1" ]]; then'
+        start = text.find(marker)
+        self.assertNotEqual(start, -1, "Shipping QIV_EXPORT_CLEAN_USERDATA block missing in build_aosp16.sh")
+        end = text.find("Shipping signing complete", start)
+        self.assertNotEqual(end, -1, "Shipping completion banner missing after QIV_EXPORT_CLEAN_USERDATA block")
+        block = text[start:end]
+        self.assertNotIn(
+            'cp -f "${STAGE_DIR}/userdata.ext4.img"',
+            block,
+            "Shipping clean-userdata export must never copy potentially-booted STAGE_DIR/userdata.ext4.img",
+        )
+        self.assertIn(
+            "${SIGNED_IMG_HOST}",
+            block,
+            "Shipping clean-userdata export must extract clean userdata.img directly from SIGNED_IMG_HOST",
+        )
+        self.assertIn(
+            "trap 'rm -rf \"${SHIP_UD_TMP}\"' EXIT",
+            block,
+            "Shipping clean-userdata export must clean up SHIP_UD_TMP via an EXIT trap",
+        )
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell key generator tests run on Windows")
+    def test_keygen_script_purges_preexisting_explicit_aces_and_enforces_sid_owner_only(self) -> None:
+        self.assertTrue(KEYGEN_PS1.is_file(), f"Missing {KEYGEN_PS1}")
+
+        with tempfile.TemporaryDirectory(prefix="qiv_test_d8_acl_") as td:
+            out_dir = pathlib.Path(td) / "preexisting_keys"
+            out_dir.mkdir()
+            # Pre-seed an explicit non-owner ACE (BUILTIN\Users, S-1-5-32-545) on the existing directory.
+            grant = subprocess.run(
+                ["icacls.exe", str(out_dir), "/grant", "*S-1-5-32-545:(OI)(CI)RX"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(grant.returncode, 0, grant.stderr + grant.stdout)
+
+            proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(KEYGEN_PS1),
+                    "-OutDir",
+                    str(out_dir),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+
+            inspect_ps = (
+                "$ownerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"
+                "Write-Output ('OWNER=' + $ownerSid);"
+                "$root = $env:QIV_ACL_INSPECT_DIR;"
+                "$targets = @($root, (Join-Path $root 'releasekey.pk8'), (Join-Path $root 'releasekey.x509.pem'));"
+                "foreach ($t in $targets) {"
+                "  if ([System.IO.Directory]::Exists($t)) {"
+                "    $acl = [System.IO.Directory]::GetAccessControl($t, [System.Security.AccessControl.AccessControlSections]::Access)"
+                "  } else {"
+                "    $acl = [System.IO.File]::GetAccessControl($t, [System.Security.AccessControl.AccessControlSections]::Access)"
+                "  }"
+                "  $sids = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value + ':' + $_.AccessControlType + ':' + $_.IsInherited });"
+                "  Write-Output ('TARGET=' + $t + '|PROTECTED=' + $acl.AreAccessRulesProtected + '|ACES=' + ($sids -join ','))"
+                "}"
+            )
+            inspect_env = os.environ.copy()
+            inspect_env["QIV_ACL_INSPECT_DIR"] = str(out_dir)
+            chk = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", inspect_ps],
+                env=inspect_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stderr + chk.stdout)
+            lines = [ln.strip() for ln in chk.stdout.splitlines() if ln.strip()]
+            owner_sid = next(ln.split("=", 1)[1] for ln in lines if ln.startswith("OWNER="))
+            allowed_sids = {"S-1-5-18", owner_sid}
+            target_lines = [ln for ln in lines if ln.startswith("TARGET=")]
+            self.assertEqual(len(target_lines), 3, chk.stdout)
+            for tl in target_lines:
+                self.assertIn("|PROTECTED=True|", tl, f"ACL inheritance not disabled: {tl}")
+                aces_part = tl.split("|ACES=", 1)[1]
+                entries = [e for e in aces_part.split(",") if e]
+                seen_sids = set()
+                for entry in entries:
+                    sid, access_type, inherited = entry.split(":")
+                    self.assertEqual(access_type, "Allow", f"Unexpected ACE type in {tl}")
+                    self.assertEqual(inherited, "False", f"Unexpected inherited ACE in {tl}")
+                    self.assertIn(sid, allowed_sids, f"Disallowed principal SID {sid} remained in ACL: {tl}")
+                    seen_sids.add(sid)
+                self.assertEqual(seen_sids, allowed_sids, f"Expected strictly SYSTEM + owner SIDs in {tl}")
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell key generator tests run on Windows")
+    def test_keygen_script_rejects_unc_subst_and_junction_repo_aliases(self) -> None:
+        self.assertTrue(KEYGEN_PS1.is_file(), f"Missing {KEYGEN_PS1}")
+
+        # 1. UNC / admin-share alias pointing into repo must be refused immediately.
+        drive_letter = REPO_ROOT.drive.rstrip(":")
+        rest = str(REPO_ROOT).split(":", 1)[1].lstrip("\\/")
+        unc_alias = f"\\\\localhost\\{drive_letter}$\\{rest}\\_qiv_bad_unc_keys"
+        unc_probe = REPO_ROOT / "_qiv_bad_unc_keys"
+        try:
+            unc_proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(KEYGEN_PS1),
+                    "-OutDir",
+                    unc_alias,
+                    "-WslDistro",
+                    "__QivNonexistentDistro__",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(unc_proc.returncode, 0)
+            self.assertIn("Refusing", unc_proc.stderr + unc_proc.stdout)
+            self.assertFalse(unc_probe.exists())
+        finally:
+            if unc_probe.exists():
+                unc_probe.rmdir()
+
+        # 2. External NTFS directory junction pointing into repo must be refused before creating anything.
+        with tempfile.TemporaryDirectory(prefix="qiv_test_d8_junc_") as td:
+            junc_path = pathlib.Path(td) / "repo_tools_junc"
+            mk = subprocess.run(
+                ["cmd.exe", "/c", "mklink", "/J", str(junc_path), str(REPO_ROOT / "tools")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(mk.returncode, 0, mk.stderr + mk.stdout)
+            junc_target = junc_path / "_qiv_bad_junc_keys"
+            junc_proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(KEYGEN_PS1),
+                    "-OutDir",
+                    str(junc_target),
+                    "-WslDistro",
+                    "__QivNonexistentDistro__",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(junc_proc.returncode, 0)
+            self.assertIn("Refusing", junc_proc.stderr + junc_proc.stdout)
+            self.assertFalse((REPO_ROOT / "tools" / "_qiv_bad_junc_keys").exists())
+
+        # 3. subst drive mapped to repo root must be canonicalized and refused before creating anything.
+        free_letter = None
+        for ch in "ZYXWVUTSRQPONMLK":
+            if not pathlib.Path(f"{ch}:\\").exists():
+                free_letter = ch
+                break
+        if free_letter is not None:
+            subst_probe = REPO_ROOT / "_qiv_bad_subst_keys"
+            mk_subst = subprocess.run(
+                ["subst.exe", f"{free_letter}:", str(REPO_ROOT)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(mk_subst.returncode, 0, mk_subst.stderr + mk_subst.stdout)
+            try:
+                subst_proc = subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(KEYGEN_PS1),
+                        "-OutDir",
+                        f"{free_letter}:\\_qiv_bad_subst_keys",
+                        "-WslDistro",
+                        "__QivNonexistentDistro__",
+                    ],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(subst_proc.returncode, 0)
+                self.assertIn("Refusing", subst_proc.stderr + subst_proc.stdout)
+                self.assertFalse(subst_probe.exists(), "Keygen must refuse subst alias before creating directory")
+            finally:
+                subprocess.run(["subst.exe", f"{free_letter}:", "/D"], capture_output=True, check=False)
+                if subst_probe.exists():
+                    subst_probe.rmdir()
+
     @unittest.skipUnless(os.name == "nt", "PowerShell key generator tests run on Windows")
     def test_keygen_script_rejects_in_repo_path_and_generates_21_files_outside(self) -> None:
         self.assertTrue(KEYGEN_PS1.is_file(), f"Missing {KEYGEN_PS1}")
