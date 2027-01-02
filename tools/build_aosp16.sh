@@ -555,9 +555,14 @@ if [[ "${QIV_IMAGE_FLAVOUR}" == "shipping" ]]; then
         echo "[QivPlayer AOSP Build] ERROR: debug test APK or libqiv_ps_*.so unexpectedly present in shipping build!" >&2
         exit 1
     fi
+    python3 "${REPO_ROOT}/tools/check_shipping_target_files.py" --out-prod "${OUT_PROD}"
 
     echo "[QivPlayer AOSP Build] Signing shipping target-files (label=${QIV_SIGNING_LABEL}; AVB not enabled in BoardConfig.mk)..."
-    SIGN_DOCKER_ARGS=("${DOCKER_ARGS[@]}" -v "${REAL_KEYS_DIR}:/keys:ro")
+    SIGN_DOCKER_ARGS=(
+        "${DOCKER_ARGS[@]}"
+        -v "${REAL_KEYS_DIR}:/keys:ro"
+        -v "${REPO_ROOT}/tools/check_shipping_target_files.py:/tmp/check_shipping_target_files.py:ro"
+    )
     docker run "${SIGN_DOCKER_ARGS[@]}" \
         "${DOCKER_IMAGE}" \
         bash -ceu '
@@ -578,6 +583,7 @@ if [[ "${QIV_IMAGE_FLAVOUR}" == "shipping" ]]; then
                 echo "ERROR: target_files zip not found under ${DIST_DIR} or intermediates" >&2
                 exit 1
             fi
+            python3 /tmp/check_shipping_target_files.py --target-files "${TARGET_FILES}"
             SIGNED_TF="${DIST_DIR}/signed-target_files.zip"
             SIGNED_IMG="${DIST_DIR}/signed-img.zip"
             PREP_TF="${DIST_DIR}/prep-target_files.zip"
@@ -716,6 +722,8 @@ PYEOF
     if [[ -f "${OUT_PROD}/ramdisk.img" ]]; then
         cp -f "${OUT_PROD}/ramdisk.img" "${STAGE_DIR}/android-ramdisk.cpio.gz"
     fi
+    cp -f "${REAL_KERNEL_DIR}/bzImage" "${STAGE_DIR}/bzImage"
+    cp -f "${REAL_KERNEL_DIR}/kernel.config" "${STAGE_DIR}/kernel.config"
     if [[ -f "${AOSP_ROOT}/manifest-pinned.xml" ]]; then
         cp -f "${AOSP_ROOT}/manifest-pinned.xml" "${STAGE_DIR}/manifest-pinned.xml"
     fi
@@ -735,6 +743,30 @@ PYEOF
         --signing-kind "${SIGNING_KIND}" \
         --signing-certs-dir "${REAL_KEYS_DIR}" \
         --verified-boot "off"
+    if [[ "${QIV_EXPORT_CLEAN_USERDATA:-0}" == "1" ]]; then
+        echo "[QivPlayer AOSP Build] Exporting clean unbooted userdata.clean.ext4.img to ${STAGE_DIR}..."
+        (
+            SHIP_UD_TMP="$(mktemp -d /tmp/qiv_ship_ud_export_XXXXXX)"
+            trap 'rm -rf "${SHIP_UD_TMP}"' EXIT
+            if python3 - "${SIGNED_IMG_HOST}" "${SHIP_UD_TMP}/userdata.img" <<'PYEOF'
+import pathlib, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    if "userdata.img" not in zf.namelist():
+        raise SystemExit(1)
+    with zf.open("userdata.img", "r") as r, pathlib.Path(sys.argv[2]).open("wb") as w:
+        while chunk := r.read(4 * 1024 * 1024):
+            w.write(chunk)
+PYEOF
+            then
+                bash "${REPO_ROOT}/tools/export_clean_userdata.sh" --aosp-out "${SHIP_UD_TMP}" "${STAGE_DIR}"
+            elif [[ -f "${OUT_PROD}/userdata.img" ]]; then
+                bash "${REPO_ROOT}/tools/export_clean_userdata.sh" --aosp-out "${OUT_PROD}" "${STAGE_DIR}"
+            else
+                echo "[QivPlayer AOSP Build] ERROR: clean userdata.img not found in ${SIGNED_IMG_HOST} or ${OUT_PROD}." >&2
+                exit 1
+            fi
+        )
+    fi
     echo "[QivPlayer AOSP Build] Shipping signing complete (label=${QIV_SIGNING_LABEL}). Staged artifacts:"
     ls -lh "${STAGE_DIR}"
     exit 0

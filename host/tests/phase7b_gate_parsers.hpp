@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace qiv::phase7b {
 
@@ -176,6 +177,119 @@ namespace detail {
         scan = t1 + 1u;
     }
     return {};
+}
+
+/// Scans a guest serial console log for SELinux `avc: denied` (or `avc:  denied`) lines
+/// mentioning QivPlayer or Phase 7B vendor HAL domains/types.
+[[nodiscard]] inline std::vector<std::string> find_qiv_avc_denials_in_serial_log(std::string_view serial_log) {
+    static constexpr std::string_view kDomainTokens[] = {
+        "qiv_",
+        "vendor_qiv_",
+        "hal_gnss",
+        "hal_health",
+        "hal_thermal",
+        "hal_power",
+        "hal_memtrack",
+        "hal_graphics",
+        "hal_camera",
+        "hal_audio",
+        "hal_sensors",
+        "berberis",
+    };
+
+    std::vector<std::string> hits;
+    size_t start = 0u;
+    while (start <= serial_log.size()) {
+        const size_t nl = serial_log.find('\n', start);
+        std::string_view line =
+            (nl == std::string_view::npos) ? serial_log.substr(start) : serial_log.substr(start, nl - start);
+        while (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1u);
+        }
+        if (const size_t avc_pos = line.find("avc:"); avc_pos != std::string_view::npos) {
+            size_t p = avc_pos + 4u;
+            while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) {
+                ++p;
+            }
+            if (p > avc_pos + 4u && line.substr(p).starts_with("denied")) {
+                const size_t after = p + 6u;
+                const bool word_end =
+                    (after == line.size()) || (line[after] == ' ' || line[after] == '\t' || line[after] == '{');
+                if (word_end) {
+                    for (const auto tok : kDomainTokens) {
+                        if (line.find(tok) != std::string_view::npos) {
+                            hits.emplace_back(line);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        start = nl + 1u;
+    }
+    return hits;
+}
+
+/// Returns true iff VINTF manifest XML text declares any `format="hidl"` or `format='hidl'`
+/// attribute (case-insensitive, allowing whitespace around `=`).
+[[nodiscard]] inline bool contains_hidl_vintf_entry(std::string_view vintf_xml) noexcept {
+    auto ascii_lower = [](char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    auto is_ws = [](char c) noexcept -> bool {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+
+    constexpr std::string_view kKey = "format";
+    constexpr std::string_view kVal = "hidl";
+    const size_t n = vintf_xml.size();
+    for (size_t i = 0u; i + kKey.size() < n; ++i) {
+        if (i > 0u && !is_ws(vintf_xml[i - 1u]) && vintf_xml[i - 1u] != '<') {
+            continue;
+        }
+        bool key_match = true;
+        for (size_t k = 0u; k < kKey.size(); ++k) {
+            if (ascii_lower(vintf_xml[i + k]) != kKey[k]) {
+                key_match = false;
+                break;
+            }
+        }
+        if (!key_match) {
+            continue;
+        }
+        size_t p = i + kKey.size();
+        while (p < n && is_ws(vintf_xml[p])) {
+            ++p;
+        }
+        if (p >= n || vintf_xml[p] != '=') {
+            continue;
+        }
+        ++p;
+        while (p < n && is_ws(vintf_xml[p])) {
+            ++p;
+        }
+        if (p >= n || (vintf_xml[p] != '"' && vintf_xml[p] != '\'')) {
+            continue;
+        }
+        const char quote = vintf_xml[p++];
+        if (p + kVal.size() >= n) {
+            continue;
+        }
+        bool val_match = true;
+        for (size_t k = 0u; k < kVal.size(); ++k) {
+            if (ascii_lower(vintf_xml[p + k]) != kVal[k]) {
+                val_match = false;
+                break;
+            }
+        }
+        if (val_match && vintf_xml[p + kVal.size()] == quote) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace qiv::phase7b

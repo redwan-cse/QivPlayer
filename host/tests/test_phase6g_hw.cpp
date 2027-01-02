@@ -4,6 +4,7 @@
 #include "app/app_tab_bridge.hpp"
 #include "app/instance_ipc.hpp"
 #include "app/instance_manager.hpp"
+#include "app/private_adb_supervisor.hpp"
 #include "devices/device_set.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/vulkan_backend.hpp"
@@ -22,6 +23,7 @@
 #include <Psapi.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -401,12 +403,24 @@ TEST_CASE("Phase 6G Live App Tabs Gate: full-app tabs discover, switch, and clos
     REQUIRE(angle_res.has_value());
     auto angle = std::move(*angle_res);
 
+    qiv::app::PrivateAdbConfig adb_cfg{};
+    adb_cfg.adb_exe = adb_path;
+    adb_cfg.key_home_dir = tmp.path / "adb_home";
+    auto adb_sup_res = qiv::app::PrivateAdbSupervisor::create(std::move(adb_cfg));
+    INFO((adb_sup_res.has_value() ? std::string("OK") : adb_sup_res.error()));
+    REQUIRE(adb_sup_res.has_value());
+    auto adb_sup = std::move(*adb_sup_res);
+    const auto pubkey_overlay =
+        qiv::vmm::load_adb_key_initramfs_overlay_from_file_checked(adb_sup->pubkey_path());
+    REQUIRE(pubkey_overlay.has_value());
+    REQUIRE_FALSE(pubkey_overlay->empty());
+
     std::mutex serial_mu;
     std::string serial_log;
     qiv::vmm::VmConfig vcfg{};
     vcfg.bzimage_path = plan.kernel_path;
     vcfg.initramfs_path = plan.ramdisk_path;
-    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+    vcfg.extra_initramfs_cpio = *pubkey_overlay;
     vcfg.cmdline = plan.cmdline;
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
@@ -444,9 +458,17 @@ TEST_CASE("Phase 6G Live App Tabs Gate: full-app tabs discover, switch, and clos
     const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(plan.adb_port);
     qiv::app::AppTabBridge bridge;
 
+    auto adb_shell = [&](std::wstring_view cmd, uint32_t timeout_ms = 12000u) {
+        const std::array<std::wstring_view, 2> args{L"shell", cmd};
+        return adb_sup->run_for_device(plan.adb_port, args, timeout_ms);
+    };
+
     auto cleanup = [&]() {
         bridge.stop();
-        (void)run_proc(adb_path.wstring(), L"disconnect " + serial_id, 4000u);
+        if (adb_sup) {
+            const std::array<std::wstring_view, 2> disc_args{L"disconnect", serial_id};
+            (void)adb_sup->run_server_command(disc_args, 4000u);
+        }
         if (vm) {
             vm->request_stop();
             vm->join();
@@ -457,6 +479,10 @@ TEST_CASE("Phase 6G Live App Tabs Gate: full-app tabs discover, switch, and clos
         devices.reset();
         vm.reset();
         angle.reset();
+        if (adb_sup) {
+            adb_sup->shutdown();
+            adb_sup.reset();
+        }
     };
     struct ScopeGuard {
         decltype(cleanup)& fn;
@@ -484,10 +510,12 @@ TEST_CASE("Phase 6G Live App Tabs Gate: full-app tabs discover, switch, and clos
         // On `user` builds (`ro.debuggable=0`), `/dev/console` root shell is disabled; fall back to loopback ADB.
         ++boot_ticks;
         if (boot_ticks >= 8 && (boot_ticks % 4) == 0) {
-            (void)run_proc(adb_path.wstring(), L"disconnect " + serial_id, 3000u);
-            (void)run_proc(adb_path.wstring(), L"connect " + serial_id, 3000u);
-            const auto bc = run_proc(adb_path.wstring(), L"-s " + serial_id + L" shell getprop sys.boot_completed", 3000u);
-            if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {
+            const std::array<std::wstring_view, 2> disc_args{L"disconnect", serial_id};
+            const std::array<std::wstring_view, 2> conn_args{L"connect", serial_id};
+            (void)adb_sup->run_server_command(disc_args, 3000u);
+            (void)adb_sup->run_server_command(conn_args, 3000u);
+            const auto bc = adb_shell(L"getprop sys.boot_completed", 3000u);
+            if (bc.has_value() && bc->exit_code == 0 && trim_str(bc->stdout_text) == "1") {
                 boot_completed = true;
                 break;
             }
@@ -495,14 +523,15 @@ TEST_CASE("Phase 6G Live App Tabs Gate: full-app tabs discover, switch, and clos
     }
     REQUIRE(boot_completed);
 
-    // Wait for local-owner CPIO ADB auth + start event-driven AppTabBridge.
-    (void)run_proc(adb_path.wstring(), L"start-server", 10000u);
+    // Wait for isolated private ADB auth + start event-driven AppTabBridge sharing the same supervisor.
     bool adb_ok = false;
     for (int i = 0; i < 20; ++i) {
-        (void)run_proc(adb_path.wstring(), L"disconnect " + serial_id, 4000u);
-        (void)run_proc(adb_path.wstring(), L"connect " + serial_id, 4000u);
-        const auto p = run_proc(adb_path.wstring(), L"-s " + serial_id + L" shell getenforce", 5000u);
-        if (p.launched && p.exit_code == 0u && trim_str(p.output) == "Enforcing") {
+        const std::array<std::wstring_view, 2> disc_args{L"disconnect", serial_id};
+        const std::array<std::wstring_view, 2> conn_args{L"connect", serial_id};
+        (void)adb_sup->run_server_command(disc_args, 4000u);
+        (void)adb_sup->run_server_command(conn_args, 4000u);
+        const auto p = adb_shell(L"getenforce", 5000u);
+        if (p.has_value() && p->exit_code == 0 && trim_str(p->stdout_text) == "Enforcing") {
             adb_ok = true;
             break;
         }
@@ -510,18 +539,18 @@ TEST_CASE("Phase 6G Live App Tabs Gate: full-app tabs discover, switch, and clos
     }
     REQUIRE(adb_ok);
 
-    bridge.start(plan.adb_port, adb_path);
+    bridge.start(plan.adb_port, adb_path, adb_sup.get());
 
     // Wake screen, grant Camera runtime permission so Camera2 opens straight to viewfinder (not PermissionsActivity),
     // and launch Gallery2, Camera2, and Settings as 3 full Android app tabs.
-    (void)run_proc(adb_path.wstring(), L"-s " + serial_id + L" shell wm dismiss-keyguard", 5000u);
-    (void)run_proc(adb_path.wstring(), L"-s " + serial_id + L" shell pm grant com.android.camera2 android.permission.CAMERA", 5000u);
-    (void)run_proc(adb_path.wstring(), L"-s " + serial_id + L" shell pm grant com.android.camera2 android.permission.RECORD_AUDIO", 5000u);
-    (void)run_proc(adb_path.wstring(), L"-s " + serial_id + L" shell am start -W -n com.android.gallery3d/.app.GalleryActivity", 12000u);
+    (void)adb_shell(L"wm dismiss-keyguard", 5000u);
+    (void)adb_shell(L"pm grant com.android.camera2 android.permission.CAMERA", 5000u);
+    (void)adb_shell(L"pm grant com.android.camera2 android.permission.RECORD_AUDIO", 5000u);
+    (void)adb_shell(L"am start -W -n com.android.gallery3d/.app.GalleryActivity", 12000u);
     std::this_thread::sleep_for(std::chrono::milliseconds(800));
-    (void)run_proc(adb_path.wstring(), L"-s " + serial_id + L" shell am start -W -n com.android.camera2/com.android.camera.CameraLauncher", 12000u);
+    (void)adb_shell(L"am start -W -n com.android.camera2/com.android.camera.CameraLauncher", 12000u);
     std::this_thread::sleep_for(std::chrono::milliseconds(800));
-    (void)run_proc(adb_path.wstring(), L"-s " + serial_id + L" shell am start -W -n com.android.settings/.Settings", 12000u);
+    (void)adb_shell(L"am start -W -n com.android.settings/.Settings", 12000u);
 
     auto wait_for_tabs = [&](auto predicate, std::chrono::milliseconds timeout) -> std::vector<qiv::app::AppTabEntry> {
         const auto dl = std::chrono::steady_clock::now() + timeout;
@@ -569,11 +598,10 @@ TEST_CASE("Phase 6G Live App Tabs Gate: full-app tabs discover, switch, and clos
     bridge.request_activate_tab(gal->task_id, gal->package_name);
     bool gallery_resumed = false;
     for (int i = 0; i < 20; ++i) {
-        const auto top = run_proc(
-            adb_path.wstring(),
-            L"-s " + serial_id + L" shell \"dumpsys activity activities | grep -m1 -E 'topResumedActivity=|mResumedActivity:'\"",
+        const auto top = adb_shell(
+            L"dumpsys activity activities | grep -m1 -E 'topResumedActivity=|mResumedActivity:'",
             5000u);
-        if (qiv::app::parse_top_resumed_package(top.output) == "com.android.gallery3d") {
+        if (top.has_value() && qiv::app::parse_top_resumed_package(top->stdout_text) == "com.android.gallery3d") {
             gallery_resumed = true;
             break;
         }
@@ -589,7 +617,7 @@ TEST_CASE("Phase 6G Live App Tabs Gate: full-app tabs discover, switch, and clos
     REQUIRE_FALSE(find_pkg(after_close, "com.android.camera2").has_value());
 
     // Return to Home, settle, and verify < 1.0% host idle CPU, 0 HLT exits, 0 CPU readbacks.
-    (void)run_proc(adb_path.wstring(), L"-s " + serial_id + L" shell input keyevent KEYCODE_HOME", 5000u);
+    (void)adb_shell(L"input keyevent KEYCODE_HOME", 5000u);
     std::this_thread::sleep_for(std::chrono::seconds(6));
 
     const uint64_t hlt_before = vm->aggregate_exit_stats().halt_exits;

@@ -341,7 +341,7 @@ BandColorStats measure_band_color_stats(
 
 } // namespace
 
-TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gallery2, 4 MiB Wi-Fi TCP, SSRF, and <1% idle CPU", "[phase6b][hw]") {
+TEST_CASE("Phase 6B Reliability Gate: 1920x1080@320dpi HWC3, Chromium, AOSP Gallery2, 4 MiB Wi-Fi TCP, SSRF, and <1% idle CPU", "[phase6b][hw]") {
     const std::filesystem::path stage_dir = find_stage_dir();
     const std::filesystem::path bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
     const std::wstring adb_exe = locate_exe(L"adb.exe");
@@ -510,13 +510,13 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gall
     INFO("getenforce=" << enforce_mode);
     REQUIRE(enforce_mode == "Enforcing");
 
-    // 1. Dynamic HWC3 1920x1080 @ 280 dpi verification + Launcher3QuickStep running.
+    // 1. Dynamic HWC3 1920x1080 @ 320 dpi verification + Launcher3QuickStep running.
     const auto wm_size = trim_str(adb_shell(L"wm size").output);
     const auto wm_density = trim_str(adb_shell(L"wm density").output);
     const auto launcher_pid = trim_str(adb_shell(L"pidof com.android.launcher3", 5000u).output);
     INFO("wm_size=" << wm_size << " wm_density=" << wm_density << " launcher_pid=" << launcher_pid);
     REQUIRE(wm_size.find("Physical size: 1920x1080") != std::string::npos);
-    REQUIRE(wm_density.find("Physical density: 280") != std::string::npos);
+    REQUIRE(wm_density.find("Physical density: 320") != std::string::npos);
     REQUIRE_FALSE(launcher_pid.empty());
 
     // 2. Verify Upstream Chromium & AOSP consumer apps installed, Browser2 & GPLv3 Cromite/Fossify gone, zero Google APKs.
@@ -728,7 +728,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gall
             break;
         }
     }
-    std::printf("[Phase 6B Gate] size=1920x1080@280dpi dl_bytes=%llu gal_pid=%s chr_pid=%s audio_frames=%llu idle_cpu=%.3f%% readbacks=%llu\n",
+    std::printf("[Phase 6B Gate] size=1920x1080@320dpi dl_bytes=%llu gal_pid=%s chr_pid=%s audio_frames=%llu idle_cpu=%.3f%% readbacks=%llu\n",
                 static_cast<unsigned long long>(dl_bytes),
                 gal_pid.c_str(), chr_pid.c_str(),
                 static_cast<unsigned long long>(audio_frames_delta),
@@ -750,7 +750,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gall
     REQUIRE(stop_ms < 1000.0);
 }
 
-TEST_CASE("Phase 6B Local Play Store & Sign-In Gate: 1920x1080@280dpi overlayfs, non-blank Play Store & Sign-In, base apps intact", "[phase6b][gms][hw]") {
+TEST_CASE("Phase 6B Local Play Store & Sign-In Gate: 1920x1080@320dpi overlayfs, non-blank Play Store & Sign-In, base apps intact", "[phase6b][gms][hw]") {
     const std::filesystem::path stage_dir = find_stage_dir();
     const std::filesystem::path gms_overlay = stage_dir / "gms_overlay.ext4.img";
     const std::filesystem::path bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
@@ -888,9 +888,9 @@ TEST_CASE("Phase 6B Local Play Store & Sign-In Gate: 1920x1080@280dpi overlayfs,
     INFO("gms_getenforce=" << gms_enforce);
     REQUIRE(gms_enforce == "Enforcing");
 
-    // 1. Dynamic 1920x1080 @ 280 dpi + base apps intact alongside Play Store overlay.
+    // 1. Dynamic 1920x1080 @ 320 dpi + base apps intact alongside Play Store overlay.
     REQUIRE(adb_shell(L"wm size").output.find("Physical size: 1920x1080") != std::string::npos);
-    REQUIRE(adb_shell(L"wm density").output.find("Physical density: 280") != std::string::npos);
+    REQUIRE(adb_shell(L"wm density").output.find("Physical density: 320") != std::string::npos);
 
     const auto pkgs = adb_shell(L"pm list packages").output;
     REQUIRE(pkgs.find("com.android.vending") != std::string::npos);
@@ -926,7 +926,7 @@ TEST_CASE("Phase 6B Local Play Store & Sign-In Gate: 1920x1080@280dpi overlayfs,
     REQUIRE(crash_log.find("com.google.android.gms") == std::string::npos);
     REQUIRE(angle->cpu_readback_count() + vk->cpu_readback_count() == 0u);
 
-    std::printf("[Phase 6B GMS Gate] 1920x1080@280dpi vending_pid=%s play_colors=%zu signin_colors=%zu\n",
+    std::printf("[Phase 6B GMS Gate] 1920x1080@320dpi vending_pid=%s play_colors=%zu signin_colors=%zu\n",
                 vending_pid.c_str(), play_colors, signin_colors);
     std::fflush(stdout);
 

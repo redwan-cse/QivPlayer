@@ -97,11 +97,15 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     Keep GitHub Issue `#19` open until the owner either implements or explicitly defers: (a) a
     project-controlled Digitalis mirror (`tools/sync_digitalis.sh` currently fetches pinned upstream),
     (b) signed attestation for release Android images, and (c) Authenticode code signing (`D12`, item 8).
-23. **Owner-gated `#7` & `#10` operations.**
+23. **Owner-gated `#7` operations (`#10` DONE in Phase 7B.9).**
     (a) Commit `D14` `age` public recipient `.github/fuzz-artifact-recipient.txt` and trigger
     `fuzz-nightly.yml`, plus register the `D7` Task Scheduler nightly hardware gate (`docs/OPERATIONS-NIGHTLY.md`)
-    for 7 green nights (or waive) to close `#7`. (b) Generate real `D8` Android release keys outside the
-    repository/CI and run `QIV_IMAGE_FLAVOUR=shipping` to close `#10`.
+    for 7 green nights (or waive) to close `#7`. (b) **[DONE in Phase 7B.9]** Generated real `D8`
+    owner Android release keys strictly outside Git/CI (`%USERPROFILE%\.qivplayer-keys\android-release-keys\`)
+    and qualified `aosp16-7b9-user` (`QIV_IMAGE_FLAVOUR=shipping`, `user`/`release-keys`, `0` test-key
+    violations across `107` APKs & `65` APEXes, `apksigner` owner `platform` cert verified, `adb root`
+    refused, `0` test/root APKs, `21/21` shipping + `66/66` dev + `2/2` 15m soak gates green, WhatsApp
+    custom-ROM alert resolved) — closes `#10`; see `docs/plans/phase-7b/7B9-EXIT-GATE-AUDIT.md`.
 24. **Lazy `qiv_pcache` registration for guest-`dlopen`'d secondary ARM64 libraries (Discovered in Phase 7B.1).**
     `QIV_OPENBOOK_PCACHE_V2_HOOK` registers libraries loaded via ART `System.loadLibrary()` ->
     `NdktNativeBridge::LoadGuestLibrary()`, whereas secondary `.so` libraries loaded via guest-to-guest

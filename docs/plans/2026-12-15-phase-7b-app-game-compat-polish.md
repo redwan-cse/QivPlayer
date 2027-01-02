@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 # Phase 7B Plan: Flagship App & Modern Game Compatibility, Graphics/Media Offload, HAL Realism & Device Settings Polish
 
-**Date:** 2026-12-15 (Updated 2027-01-01 — `7B.0`–`7B.7` merged @ `30635c6` & promoted; `7B.8` merged via PR `#52` @ `6afdc7d` with `G0`–`G3` verified, **Gate D APPROVED** for local developer preview, and **Gate E deferred to Phase 7E**)
-**Status:** In Progress (`7B.0`–`7B.8` merged into `main` @ `6afdc7d`; `7B.8` Gate D approved by owner 2027-01-01 for local developer preview, Gate E deferred to Phase 7E; `7B.9` D8 owner-signed `user` exit gate next)
-**Roadmap Position:** `Phase 7A.5 (Complete, 6bf75db)` → **Phase 7B (`7B.0`–`7B.8` done @ `6afdc7d`; `7B.9` exit gate remaining — full 64-bit `x86_64` + `arm64-v8a`)** → **Phase 7C (`x86` + `armeabi-v7a` 32-bit Multilib ABI & Binary Translation Support, renamed from old Phase 7B)** → **Phase 7D (Host-Guest QoL & Controller Bridges)** → **Phase 7E (Packaging, Release Engineering & Android 10 Light Image)**
+**Date:** 2026-12-15 (Updated 2027-01-02 — **Phase 7B COMPLETE (`7B.0`–`7B.9`)**: owner-signed `D8` `user`/`release-keys` shipping image qualified, Issue `#10` satisfied, dual-flavour D16 + 2×15m soak gates green, WhatsApp custom-ROM alert resolved; ready for **Phase 7C**)
+**Status:** Complete (`7B.0`–`7B.8` merged into `main` @ `6afdc7d`; `7B.8` Gate D approved 2027-01-01, Gate E deferred to Phase 7E; `7B.9` exit gate passed — see `docs/plans/phase-7b/7B9-EXIT-GATE-AUDIT.md`)
+**Roadmap Position:** `Phase 7A.5 (Complete, 6bf75db)` → **Phase 7B (Complete — full 64-bit `x86_64` + `arm64-v8a`, owner-signed `D8` `user`/`release-keys` verified)** → **Phase 7C (`x86` + `armeabi-v7a` 32-bit Multilib ABI & Binary Translation Support — NEXT)** → **Phase 7D (Host-Guest QoL & Controller Bridges)** → **Phase 7E (Packaging, Release Engineering & Android 10 Light Image)**
 
 ---
 
@@ -118,12 +118,12 @@ Any app or game proven during Phase 7B triage to require **32-bit `x86` or `arme
 - [x] **Approval Gate D (Local Developer Preview):** **APPROVED by owner (2027-01-01)** following PR `#52` (`6afdc7d`, 11/11 CI & CodeQL green, `0` open alerts) and `G0`–`G3` qualification (Stock remains default and 100% clean).
 - [ ] **Approval Gate E (Optional Public Distribution):** Explicitly **OPEN / DEFERRED to Phase 7E** per owner decision (pending public release readiness, final legal/GPLv3+ acquisition review, production key-rotation procedures, and compatibility publication).
 
-### 7B.9 — Phase 7B Exit Gate & Owner-Signed `D8` Shipping (`user`/`release-keys`) Verification
-- [ ] **Owner-Signed `D8` Shipping Build (`QIV_IMAGE_FLAVOUR=shipping`, Issue `#10`):** Build and qualify a real owner-signed `user` / `release-keys` (`ro.debuggable=0`, zero `su`, zero `test-keys`, zero `QivRoot`/`Magisk` in Stock) AOSP 16 image using owner-held keys outside Git/CI, verifying that **WhatsApp** launches cleanly without the *"custom ROM installed"* warning and re-testing **Clash of Clans** (`Promon SHIELD`) honestly without attestation spoofing.
-- [ ] Full D16 non-soak + soak hardware gates pass on **both** `dev` and signed `user` images on one commit, including all new `[phase7b][hw][*]` filters (`ipv6`, `pagesize`, `gnss`, `hal_realism`, `audio_capture`, `display_hz`, `hwvideo`, `gpu_proc`, `gles32`, `compat_7b7`, `qivroot_stock` stock-regression).
-- [ ] `feature_evidence.tsv` + golden `features_<sku>.txt` pass CI (`0` unbacked features) and `100%` of QivPlayer's Android 16 vendor HALs are AIDL (`0` legacy HIDL services remaining).
-- [ ] Hosted CI & CodeQL **11/11 `pass`** (`0` skipped, `0` open CodeQL alerts), `tools/check_hygiene.py` PASS, `tools/ci_linux_check.sh` PASS, `SELinux Enforcing` `0` AVCs, `< 1.0%` idle CPU, `0` HLT exits, `0` presentation CPU readbacks.
-- [ ] Owner signs off before starting **Phase 7C (`x86` + `armeabi-v7a` 32-bit Multilib ABI & Binary Translation Support — covering `com.android.chrome` Monochrome 32-bit `x86` and 32-bit `armeabi-v7a` games/apps)**.
+### 7B.9 — Phase 7B Exit Gate & Owner-Signed `D8` Shipping (`user`/`release-keys`) Verification *(DONE — see `docs/plans/phase-7b/7B9-EXIT-GATE-AUDIT.md`)*
+- [x] **Owner-Signed `D8` Shipping Build (`QIV_IMAGE_FLAVOUR=shipping`, Issue `#10`):** Built and qualified QivPlayer's first real owner-signed `qivplayer_x86_64-bp4a-user` / `release-keys` (`ro.debuggable=0`, `0` `su`, `0` `test-keys` across `107` APKs & `65` APEXes, `apksigner` owner `platform` cert verified, `0` `QivRoot`/`Magisk`/test APKs) image using owner-held keys strictly outside Git/CI (`%USERPROFILE%\.qivplayer-keys\android-release-keys\`). Live Task 5 verification proved **WhatsApp** (`v2.26.49.97`) launches cleanly without the *"custom ROM installed"* warning, honestly recorded **Clash of Clans** (`v19.32.21`) Promon SHIELD `xjsxw.r: 02` termination (zero attestation spoofing, `S3.6` Q2), and confirmed **Chrome** (`crbug.com/1303857`) / **Facebook Full** / **PUBG Mobile** 32-bit `abilist32` handoff to Phase 7C.
+- [x] Full D16 quiet-state non-soak + 2×15m soak hardware gates passed across **both** matched flavours built from frozen commit `b78fe10` (`repo_dirty=false`): **`21/21` `shipping`** (incl. `[phase7b][hw][shipping_user]` `136/136` unprivileged) + **`66/66` `dev`** (`141/141` `[hw]~[soak]` tests; Phase 4 `boot_completed_sec=12.182 s`) + **`2/2` 15m soaks** (`[hw][laptop][soak]` & `[hw][desktop][soak]` 2560×1440, `0.039%` idle CPU, `p99=1.46 ms`, `0` HLT, `0` readbacks).
+- [x] `feature_evidence.tsv` (`24` XMLs) + golden `features_<sku>.txt` (`angle` + `vk13`) passed (`0` unbacked features) and `100%` of QivPlayer's Android 16 vendor HALs are AIDL (`15/15` verified live, `0` legacy HIDL entries).
+- [x] Clean Release build (`/W4 /WX`, `292/292`), `package_release.ps1` (`D12`, `0.7.9-rc1`, `ANGLE_PINS.json` synced), `clang-tidy` (`74/74`, `0` warnings), `tools/tests` (`18/18`), `tools/check_hygiene.py`, and WSL2 `tools/ci_linux_check.sh` (`8/8`) all PASSED; hosted CI & CodeQL **11/11** verified on PR before merge.
+- [ ] Owner signs off on PR merge, stage promotion, and starting **Phase 7C (`x86` + `armeabi-v7a` 32-bit Multilib ABI & Binary Translation Support — covering `com.android.chrome` Monochrome 32-bit `x86` and 32-bit `armeabi-v7a` games/apps)**.
 
 ---
 

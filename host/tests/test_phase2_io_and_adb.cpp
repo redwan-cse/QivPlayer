@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
+#include "app/app_tab_bridge.hpp"
+#include "app/private_adb_supervisor.hpp"
 #include "devices/device_set.hpp"
 #include "vmm/vm.hpp"
 
@@ -60,27 +62,6 @@ struct ProcessResult {
     DWORD exit_code = 1;
     std::string output;
 };
-
-bool run_detached_no_inherit(const std::wstring& cmdline, uint32_t timeout_ms) {
-    std::wstring mutable_cmd = cmdline;
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        return false;
-    }
-    const DWORD wait = WaitForSingleObject(pi.hProcess, timeout_ms);
-    DWORD code = 1;
-    if (wait == WAIT_OBJECT_0) {
-        GetExitCodeProcess(pi.hProcess, &code);
-    } else {
-        TerminateProcess(pi.hProcess, 1);
-    }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return wait == WAIT_OBJECT_0 && code == 0;
-}
 
 ProcessResult run_process_capture(const std::wstring& cmdline, uint32_t timeout_ms) {
     ProcessResult res{};
@@ -274,7 +255,6 @@ std::string trim_whitespace(std::string s) {
 struct ScopedTempCleanup {
     std::filesystem::path dir;
     ~ScopedTempCleanup() {
-        (void)run_detached_no_inherit(L"adb.exe disconnect 127.0.0.1:5555", 5000);
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
@@ -327,9 +307,26 @@ TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB p
     }
     REQUIRE(expected_erofs_sha.size() == 64);
 
-    // Ensure ADB server is running cleanly (without inheriting any test pipe handles).
-    REQUIRE(run_detached_no_inherit(L"adb.exe start-server", 15000));
-    (void)run_detached_no_inherit(L"adb.exe disconnect 127.0.0.1:5555", 5000);
+    // Isolate all Phase 2 ADB traffic under PrivateAdbSupervisor (ADB_LOCAL_TRANSPORT_MAX_PORT=5554)
+    // and bind an ephemeral loopback port (!= 5555..5585) so any developer global adb.exe server is untouched.
+    const auto adb_exe = qiv::app::find_host_adb_executable();
+    REQUIRE_FALSE(adb_exe.empty());
+
+    qiv::app::PrivateAdbConfig adb_cfg{};
+    adb_cfg.adb_exe = adb_exe;
+    adb_cfg.key_home_dir = temp_dir / "adb_home";
+    auto adb_sup_res = qiv::app::PrivateAdbSupervisor::create(std::move(adb_cfg));
+    INFO((adb_sup_res.has_value() ? std::string("OK") : adb_sup_res.error()));
+    REQUIRE(adb_sup_res.has_value());
+    auto adb_sup = std::move(*adb_sup_res);
+    struct SupervisorShutdownGuard {
+        qiv::app::PrivateAdbSupervisor* sup = nullptr;
+        ~SupervisorShutdownGuard() {
+            if (sup != nullptr) {
+                sup->shutdown();
+            }
+        }
+    } adb_sup_guard{adb_sup.get()};
 
     // 2. Boot Vm + DeviceSet (qiv_blk0 EROFS RO, qiv_blk1 ext4 RW, qiv_adb on 127.0.0.1:5555).
     std::mutex serial_mu;
@@ -361,17 +358,19 @@ TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB p
     dev_cfg.blk_disks.push_back({erofs_img, true});
     dev_cfg.blk_disks.push_back({ext4_img, false});
     dev_cfg.enable_adb = true;
-    dev_cfg.adb_port = QIV_ADB_DEFAULT_PORT; // 5555
+    dev_cfg.adb_port = 0u; // Ephemeral loopback port outside global adb.exe's 5555..5585 auto-scan range.
 
     auto dev_res = qiv::devices::DeviceSet::create(*vm, dev_cfg);
     INFO((dev_res.has_value() ? std::string("OK") : dev_res.error()));
     REQUIRE(dev_res.has_value());
     auto devices = std::move(*dev_res);
-    REQUIRE(devices->adb_bound_port() == 5555);
+    const uint16_t adb_port = devices->adb_bound_port();
+    REQUIRE(adb_port != 0u);
+    REQUIRE(adb_port != QIV_ADB_DEFAULT_PORT);
 
-    // 3. Audit live OS IPv4 & IPv6 TCP tables: port 5555 MUST listen exclusively on 127.0.0.1
+    // 3. Audit live OS IPv4 & IPv6 TCP tables: bound ADB port MUST listen exclusively on 127.0.0.1
     // (never 0.0.0.0 or dual-stack IPv6 ::).
-    const auto audit = audit_tcp_port_listeners(5555);
+    const auto audit = audit_tcp_port_listeners(adb_port);
     INFO("loopback_listeners=" << audit.loopback_listeners
          << " non_loopback_listeners=" << audit.non_loopback_listeners
          << " ipv6_listeners=" << audit.ipv6_listeners);
@@ -404,34 +403,42 @@ TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB p
     // Give PID 1 a tiny moment to fork /bin/qiv_adbd and open /dev/qiv_adb.
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    // 4a. Disconnect any stale host adb daemon transport on 127.0.0.1:5555, then connect fresh.
-    (void)run_process_capture(L"adb.exe disconnect 127.0.0.1:5555", 5000);
+    // 4a. Disconnect any stale transport on the bound loopback port, then connect fresh via private supervisor.
+    const std::string serial_ascii = "127.0.0.1:" + std::to_string(adb_port);
+    const std::wstring serial_w = L"127.0.0.1:" + std::to_wstring(adb_port);
+    const std::array<std::wstring_view, 2> kDiscArgs{L"disconnect", serial_w};
+    const std::array<std::wstring_view, 2> kConnArgs{L"connect", serial_w};
+    (void)adb_sup->run_server_command(kDiscArgs, 5000u);
     {
-        const auto res = run_process_capture(L"adb.exe connect 127.0.0.1:5555", 15000);
-        INFO("adb connect output:\n" << res.output);
-        REQUIRE(res.launched);
-        REQUIRE_FALSE(res.timed_out);
-        REQUIRE(res.exit_code == 0);
-        REQUIRE(res.output.find("connected to 127.0.0.1:5555") != std::string::npos);
+        const auto res = adb_sup->run_server_command(kConnArgs, 15000u);
+        REQUIRE(res.has_value());
+        const std::string combined = res->stdout_text + res->stderr_text;
+        INFO("adb connect output:\n" << combined);
+        REQUIRE_FALSE(res->timed_out);
+        REQUIRE(res->exit_code == 0);
+        REQUIRE(combined.find("connected to " + serial_ascii) != std::string::npos);
     }
 
     // 4b. adb shell: kernel version, SMP cores, and ZERO virtual/hardware NICs
     //     (only kernel software-only loopback/netd dummy+vti pseudo-interfaces allowed).
     {
-        const auto res = run_process_capture(
-            L"adb.exe -s 127.0.0.1:5555 shell \"echo K=$(uname -r) N=$(nproc) NET=$(ls /sys/class/net | tr '\\n' ',')END\"",
-            15000);
-        INFO("adb shell sysinfo output:\n" << res.output);
-        REQUIRE(res.launched);
-        REQUIRE_FALSE(res.timed_out);
-        REQUIRE(res.exit_code == 0);
-        REQUIRE(res.output.find("K=6.1.") != std::string::npos);
-        REQUIRE(res.output.find("N=2") != std::string::npos);
-        const size_t net_pos = res.output.find("NET=");
-        const size_t end_pos = res.output.find("END", net_pos == std::string::npos ? 0u : net_pos);
+        static constexpr std::array<std::wstring_view, 2> kSysInfoArgs{
+            L"shell",
+            L"echo K=$(uname -r) N=$(nproc) NET=$(ls /sys/class/net | tr '\\n' ',')END",
+        };
+        const auto res = adb_sup->run_for_device(adb_port, kSysInfoArgs, 15000u);
+        REQUIRE(res.has_value());
+        const std::string combined = res->stdout_text + res->stderr_text;
+        INFO("adb shell sysinfo output:\n" << combined);
+        REQUIRE_FALSE(res->timed_out);
+        REQUIRE(res->exit_code == 0);
+        REQUIRE(combined.find("K=6.1.") != std::string::npos);
+        REQUIRE(combined.find("N=2") != std::string::npos);
+        const size_t net_pos = combined.find("NET=");
+        const size_t end_pos = combined.find("END", net_pos == std::string::npos ? 0u : net_pos);
         REQUIRE(net_pos != std::string::npos);
         REQUIRE(end_pos != std::string::npos);
-        const std::string net_list = res.output.substr(net_pos + 4u, end_pos - (net_pos + 4u));
+        const std::string net_list = combined.substr(net_pos + 4u, end_pos - (net_pos + 4u));
         bool saw_lo = false;
         size_t cur = 0u;
         while (cur < net_list.size()) {
@@ -456,29 +463,34 @@ TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB p
 
     // 4c. Mount EROFS RO (/dev/qiv_blk0) + ext4 RW (/dev/qiv_blk1), verify EROFS SHA-256 & RO refusal
     {
-        const auto res = run_process_capture(
-            L"adb.exe -s 127.0.0.1:5555 shell \"mount -t erofs -o ro /dev/qiv_blk0 /mnt/sys && "
+        static constexpr std::array<std::wstring_view, 2> kMountArgs{
+            L"shell",
+            L"mount -t erofs -o ro /dev/qiv_blk0 /mnt/sys && "
             L"mount -t ext4 /dev/qiv_blk1 /mnt/data && "
             L"sha256sum /mnt/sys/payload.bin && "
-            L"(echo bad > /mnt/sys/nope 2>&1 || echo QIV_RO_REFUSED)\"",
-            20000);
-        INFO("adb mount/erofs output:\n" << res.output);
-        REQUIRE(res.launched);
-        REQUIRE_FALSE(res.timed_out);
-        REQUIRE(res.exit_code == 0);
-        REQUIRE(res.output.find(expected_erofs_sha) != std::string::npos);
-        REQUIRE(res.output.find("QIV_RO_REFUSED") != std::string::npos);
+            L"(echo bad > /mnt/sys/nope 2>&1 || echo QIV_RO_REFUSED)",
+        };
+        const auto res = adb_sup->run_for_device(adb_port, kMountArgs, 20000u);
+        REQUIRE(res.has_value());
+        const std::string combined = res->stdout_text + res->stderr_text;
+        INFO("adb mount/erofs output:\n" << combined);
+        REQUIRE_FALSE(res->timed_out);
+        REQUIRE(res->exit_code == 0);
+        REQUIRE(combined.find(expected_erofs_sha) != std::string::npos);
+        REQUIRE(combined.find("QIV_RO_REFUSED") != std::string::npos);
     }
 
     // 4d. Real Windows `adb logcat -d`
     {
-        const auto res = run_process_capture(L"adb.exe -s 127.0.0.1:5555 logcat -d", 15000);
-        INFO("adb logcat -d output (first 1024B):\n" << res.output.substr(0, 1024));
-        REQUIRE(res.launched);
-        REQUIRE_FALSE(res.timed_out);
-        REQUIRE(res.exit_code == 0);
-        REQUIRE(res.output.find("qiv_bus:") != std::string::npos);
-        REQUIRE(res.output.find("qiv_adb:") != std::string::npos);
+        static constexpr std::array<std::wstring_view, 2> kLogcatArgs{L"logcat", L"-d"};
+        const auto res = adb_sup->run_for_device(adb_port, kLogcatArgs, 15000u);
+        REQUIRE(res.has_value());
+        const std::string combined = res->stdout_text + res->stderr_text;
+        INFO("adb logcat -d output (first 1024B):\n" << combined.substr(0, 1024));
+        REQUIRE_FALSE(res->timed_out);
+        REQUIRE(res->exit_code == 0);
+        REQUIRE(combined.find("qiv_bus:") != std::string::npos);
+        REQUIRE(combined.find("qiv_adb:") != std::string::npos);
     }
 
     // 4e. 100 MiB `adb push` to ext4 RW + umount/remount persistence + exact SHA-256 match
@@ -489,59 +501,66 @@ TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB p
 
     const auto push_start = std::chrono::steady_clock::now();
     {
-        const std::wstring cmd =
-            L"adb.exe -s 127.0.0.1:5555 push \"" + host_100m.wstring() + L"\" /mnt/data/payload100m.bin";
-        const auto res = run_process_capture(cmd, 60000);
-        INFO("adb push 100 MiB output:\n" << res.output);
-        REQUIRE(res.launched);
-        REQUIRE_FALSE(res.timed_out);
-        REQUIRE(res.exit_code == 0);
+        const std::wstring host_100m_w = host_100m.wstring();
+        const std::array<std::wstring_view, 3> push_args{
+            L"push", host_100m_w, L"/mnt/data/payload100m.bin"};
+        const auto res = adb_sup->run_for_device(adb_port, push_args, 60000u);
+        REQUIRE(res.has_value());
+        INFO("adb push 100 MiB output:\n" << res->stdout_text << res->stderr_text);
+        REQUIRE_FALSE(res->timed_out);
+        REQUIRE(res->exit_code == 0);
     }
     const double push_sec = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - push_start).count();
     const double push_mib_s = 100.0 / (push_sec > 1e-6 ? push_sec : 1e-6);
 
     {
-        const auto res = run_process_capture(
-            L"adb.exe -s 127.0.0.1:5555 shell \"sync && umount /mnt/data && "
-            L"mount -t ext4 /dev/qiv_blk1 /mnt/data && sha256sum /mnt/data/payload100m.bin\"",
-            30000);
-        INFO("adb remount sha256sum output:\n" << res.output << "\nexpected: " << expected_100m_sha);
-        REQUIRE(res.launched);
-        REQUIRE_FALSE(res.timed_out);
-        REQUIRE(res.exit_code == 0);
-        REQUIRE(res.output.find(expected_100m_sha) != std::string::npos);
+        static constexpr std::array<std::wstring_view, 2> kRemountArgs{
+            L"shell",
+            L"sync && umount /mnt/data && "
+            L"mount -t ext4 /dev/qiv_blk1 /mnt/data && sha256sum /mnt/data/payload100m.bin",
+        };
+        const auto res = adb_sup->run_for_device(adb_port, kRemountArgs, 30000u);
+        REQUIRE(res.has_value());
+        const std::string combined = res->stdout_text + res->stderr_text;
+        INFO("adb remount sha256sum output:\n" << combined << "\nexpected: " << expected_100m_sha);
+        REQUIRE_FALSE(res->timed_out);
+        REQUIRE(res->exit_code == 0);
+        REQUIRE(combined.find(expected_100m_sha) != std::string::npos);
     }
 
     // 4f. Review Focus #3: Live disconnect & reconnect mid-session against /dev/qiv_adb + qiv_adbd
     {
-        const auto disc = run_process_capture(L"adb.exe disconnect 127.0.0.1:5555", 10000);
-        INFO("adb mid-session disconnect output:\n" << disc.output);
-        REQUIRE(disc.launched);
-        REQUIRE_FALSE(disc.timed_out);
+        const auto disc = adb_sup->run_server_command(kDiscArgs, 10000u);
+        REQUIRE(disc.has_value());
+        INFO("adb mid-session disconnect output:\n" << disc->stdout_text << disc->stderr_text);
+        REQUIRE_FALSE(disc->timed_out);
 
-        const auto reconn = run_process_capture(L"adb.exe connect 127.0.0.1:5555", 15000);
-        INFO("adb mid-session reconnect output:\n" << reconn.output);
-        REQUIRE(reconn.launched);
-        REQUIRE_FALSE(reconn.timed_out);
-        REQUIRE(reconn.exit_code == 0);
-        REQUIRE(reconn.output.find("connected to 127.0.0.1:5555") != std::string::npos);
+        const auto reconn = adb_sup->run_server_command(kConnArgs, 15000u);
+        REQUIRE(reconn.has_value());
+        const std::string reconn_combined = reconn->stdout_text + reconn->stderr_text;
+        INFO("adb mid-session reconnect output:\n" << reconn_combined);
+        REQUIRE_FALSE(reconn->timed_out);
+        REQUIRE(reconn->exit_code == 0);
+        REQUIRE(reconn_combined.find("connected to " + serial_ascii) != std::string::npos);
 
-        const auto post = run_process_capture(
-            L"adb.exe -s 127.0.0.1:5555 shell \"echo QIV_RECONNECT_OK\"", 15000);
-        INFO("adb post-reconnect shell output:\n" << post.output);
-        REQUIRE(post.launched);
-        REQUIRE_FALSE(post.timed_out);
-        REQUIRE(post.exit_code == 0);
-        REQUIRE(post.output.find("QIV_RECONNECT_OK") != std::string::npos);
+        static constexpr std::array<std::wstring_view, 2> kReconnShellArgs{
+            L"shell", L"echo QIV_RECONNECT_OK"};
+        const auto post = adb_sup->run_for_device(adb_port, kReconnShellArgs, 15000u);
+        REQUIRE(post.has_value());
+        const std::string post_combined = post->stdout_text + post->stderr_text;
+        INFO("adb post-reconnect shell output:\n" << post_combined);
+        REQUIRE_FALSE(post->timed_out);
+        REQUIRE(post->exit_code == 0);
+        REQUIRE(post_combined.find("QIV_RECONNECT_OK") != std::string::npos);
     }
 
     // Disconnect ADB cleanly before measuring idle CPU.
     {
-        const auto res = run_process_capture(L"adb.exe disconnect 127.0.0.1:5555", 10000);
-        INFO("adb disconnect output:\n" << res.output);
-        REQUIRE(res.launched);
-        REQUIRE_FALSE(res.timed_out);
+        const auto res = adb_sup->run_server_command(kDiscArgs, 10000u);
+        REQUIRE(res.has_value());
+        INFO("adb disconnect output:\n" << res->stdout_text << res->stderr_text);
+        REQUIRE_FALSE(res->timed_out);
     }
 
     // 5. Measure 5.0 seconds of idle host CPU with all Phase 2 devices attached.
