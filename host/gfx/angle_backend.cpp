@@ -313,6 +313,59 @@ constexpr uint64_t kMaxSwTransferBytes = 64ULL * 1024ULL * 1024ULL;
     return total_bytes > 0ULL && total_bytes <= kMaxSwTransferBytes && bytes >= total_bytes;
 }
 
+std::mutex g_angle_display_ref_mutex;
+std::unordered_map<QivEglDisplay, uint32_t> g_angle_display_refs;
+
+// Process-wide refcount for eglInitialize/eglTerminate: ANGLE returns a process-singleton
+// EGLDisplay for identical eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, Vulkan) attributes,
+// and EGL 1.5 eglTerminate() is NOT reference-counted. Without refcounting, destroying one
+// AngleBackend tears down the shared EGLDisplay/VkDevice underneath any live sibling instance.
+[[nodiscard]] bool angle_display_acquire(
+    QivEglDisplay dpy,
+    decltype(AngleProcs::eglInitialize) pfn_init,
+    decltype(AngleProcs::eglTerminate) pfn_term,
+    QivEglInt* out_major,
+    QivEglInt* out_minor) noexcept {
+    if (dpy == nullptr || pfn_init == nullptr) {
+        return false;
+    }
+    std::lock_guard lock(g_angle_display_ref_mutex);
+    const bool already_held = g_angle_display_refs.find(dpy) != g_angle_display_refs.end();
+    if (pfn_init(dpy, out_major, out_minor) == kEglFalse) {
+        return false;
+    }
+    try {
+        ++g_angle_display_refs[dpy];
+        return true;
+    } catch (...) {
+        if (!already_held && pfn_term != nullptr) {
+            (void)pfn_term(dpy);
+        }
+        return false;
+    }
+}
+
+// Returns true iff the last process holder released `dpy` and eglTerminate() was called.
+[[nodiscard]] bool angle_display_release(
+    QivEglDisplay dpy,
+    decltype(AngleProcs::eglTerminate) pfn_term) noexcept {
+    if (dpy == nullptr) {
+        return false;
+    }
+    std::lock_guard lock(g_angle_display_ref_mutex);
+    if (const auto it = g_angle_display_refs.find(dpy); it != g_angle_display_refs.end()) {
+        if (it->second > 1u) {
+            --it->second;
+            return false;
+        }
+        g_angle_display_refs.erase(it);
+    }
+    if (pfn_term != nullptr) {
+        (void)pfn_term(dpy);
+    }
+    return true;
+}
+
 std::mutex g_angle_blob_cache_mutex;
 std::vector<std::pair<QivEglDisplay, std::weak_ptr<IBlobCacheStore>>> g_angle_blob_caches;
 thread_local std::weak_ptr<IBlobCacheStore> t_angle_blob_cache;
@@ -1026,15 +1079,17 @@ AngleBackend::~AngleBackend() {
     }
 
     const QivEglDisplay destroyed_display = display_;
-    if (display_ != nullptr && procs_.eglTerminate != nullptr) {
-        (void)procs_.eglTerminate(display_);
+    bool terminated_display = false;
+    if (display_ != nullptr) {
+        terminated_display = angle_display_release(display_, procs_.eglTerminate);
         display_ = nullptr;
     }
     if (shader_cache_) {
         {
             std::lock_guard lock(g_angle_blob_cache_mutex);
             std::erase_if(g_angle_blob_caches, [&](const auto& entry) {
-                return entry.first == destroyed_display || entry.second.expired() ||
+                return (terminated_display && entry.first == destroyed_display) ||
+                       entry.second.expired() ||
                        entry.second.lock() == shader_cache_;
             });
         }
@@ -1361,9 +1416,8 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
             }
             QivEglInt maj = 0;
             QivEglInt min = 0;
-            if (backend->procs_.eglInitialize(vk_dpy, &maj, &min) == kEglFalse) {
+            if (!angle_display_acquire(vk_dpy, backend->procs_.eglInitialize, backend->procs_.eglTerminate, &maj, &min)) {
                 vk_diag = format_egl_err("eglInitialize(ANGLE Vulkan)", backend->procs_.eglGetError());
-                (void)backend->procs_.eglTerminate(vk_dpy);
                 return false;
             }
 
@@ -1377,7 +1431,7 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
                     }
                     st.reset();
                 }
-                (void)backend->procs_.eglTerminate(vk_dpy);
+                (void)angle_display_release(vk_dpy, backend->procs_.eglTerminate);
             };
 
             std::unique_ptr<AngleVulkanState> st = std::make_unique<AngleVulkanState>();
@@ -1604,15 +1658,17 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
             }
 
             const QivEglDisplay dead_dpy = backend->display_;
-            if (backend->display_ != nullptr && backend->procs_.eglTerminate != nullptr) {
-                (void)backend->procs_.eglTerminate(backend->display_);
+            bool terminated_dead_dpy = false;
+            if (backend->display_ != nullptr) {
+                terminated_dead_dpy = angle_display_release(backend->display_, backend->procs_.eglTerminate);
                 backend->display_ = nullptr;
             }
             if (backend->shader_cache_) {
                 {
                     std::lock_guard lock(g_angle_blob_cache_mutex);
                     std::erase_if(g_angle_blob_caches, [&](const auto& entry) {
-                        return entry.first == dead_dpy || entry.second.expired() ||
+                        return (terminated_dead_dpy && entry.first == dead_dpy) ||
+                               entry.second.expired() ||
                                entry.second.lock() == backend->shader_cache_;
                     });
                 }
@@ -1697,9 +1753,10 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
                 format_egl_err("eglGetPlatformDisplayEXT(EGL_PLATFORM_DEVICE_EXT)", backend->procs_.eglGetError()));
         }
 
-        if (backend->procs_.eglInitialize(backend->display_, &backend->egl_major_, &backend->egl_minor_) == kEglFalse) {
+        if (!angle_display_acquire(
+                backend->display_, backend->procs_.eglInitialize, backend->procs_.eglTerminate,
+                &backend->egl_major_, &backend->egl_minor_)) {
             const auto err = format_egl_err("eglInitialize", backend->procs_.eglGetError());
-            (void)backend->procs_.eglTerminate(backend->display_);
             backend->display_ = nullptr;
             return std::unexpected(err);
         }

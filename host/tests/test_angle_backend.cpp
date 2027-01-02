@@ -3405,3 +3405,63 @@ TEST_CASE("Phase 7B.6B Deferred Minors HW: real 2x/4x MSAA default surfaces and 
         CHECK((*d3d_res)->has_dedicated_angle_d3d11_device_for_test());
     }
 }
+
+TEST_CASE("AngleBackend shared ANGLE Vulkan EGLDisplay stays alive when sibling instance destructs",
+          "[gfx][angle][hw][shared_display_refcount]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Shared Display Refcount Test";
+    wcfg.width = 256;
+    wcfg.height = 256;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 256, 256, false);
+    REQUIRE(sc_res.has_value());
+    auto& swapchain = *sc_res;
+
+    qiv::gfx::FramePresenter primary_presenter;
+    auto primary_res = qiv::gfx::AngleBackend::create(
+        swapchain.device(), &primary_presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+        {}, {}, qiv::gfx::AngleSubBackend::Vulkan);
+    REQUIRE(primary_res.has_value());
+    auto primary = std::move(*primary_res);
+    REQUIRE(primary->is_vulkan_backend());
+
+    // Create and destroy an overlapping ANGLE Vulkan sibling in the same process (exact Phase 4 pre-pass pattern).
+    {
+        qiv::gfx::FramePresenter sibling_presenter;
+        auto sibling_res = qiv::gfx::AngleBackend::create(
+            swapchain.device(), &sibling_presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+            {}, {}, qiv::gfx::AngleSubBackend::Vulkan);
+        REQUIRE(sibling_res.has_value());
+        REQUIRE((*sibling_res)->is_vulkan_backend());
+    }
+
+    // Sibling destruction must NOT have eglTerminate()'d primary's shared EGLDisplay/VkDevice.
+    const uint32_t cb = primary->create_color_buffer(64u, 64u, 0x1908u);
+    const uint32_t surf = primary->create_window_surface(1u, 64u, 64u);
+    const uint32_t ctx = primary->create_context(1u, 0u, 0x30002u);
+    REQUIRE(cb != 0u);
+    REQUIRE(surf != 0u);
+    REQUIRE(ctx != 0u);
+    REQUIRE(primary->set_window_color_buffer(surf, cb, 0u, 0u, 0u) == 0);
+
+    uint32_t bctx = 0u, bsurf = 0u;
+    {
+        std::lock_guard lock(primary->angle_mutex());
+        REQUIRE(primary->make_current(ctx, surf, surf, bctx, bsurf) == 0);
+        primary->procs().glViewport(0, 0, 64, 64);
+        primary->procs().glClearColor(0.0f, 0.8f, 1.0f, 1.0f);
+        primary->procs().glClear(0x00004000u);
+        primary->procs().glFinish();
+        REQUIRE(primary->make_current(0u, 0u, 0u, bctx, bsurf) == 0);
+    }
+    REQUIRE(primary->flush_window_color_buffer(surf, ctx) == 0);
+    REQUIRE(primary->post_color_buffer(cb) == 0);
+    REQUIRE(primary_presenter.presented_frame_count() >= 1u);
+    REQUIRE(primary->cpu_readback_count() == 0ULL);
+
+    primary->destroy_context(ctx);
+    primary->destroy_window_surface(surf);
+    primary->close_color_buffer(cb);
+}

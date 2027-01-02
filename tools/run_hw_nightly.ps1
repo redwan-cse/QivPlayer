@@ -305,7 +305,7 @@ try {
     $env:QIV_REQUIRE_PHASE7A_HW = '1'
     $env:QIV_REQUIRE_PHASE7B_HW = '1'
 
-    # Complete authoritative D16 non-soak [hw]~[soak] filter list (66 disjoint filters = 140 tests;
+    # Complete authoritative D16 non-soak [hw]~[soak] filter list (66 disjoint filters = 141 tests;
     # synced with qiv_host_tests.exe "[hw]~[soak]" --list-tests).
     $allowSkip = @('[phase6a][gms][hw]', '[phase6b][gms][hw]', '[phase7b][hw][qivroot]', '[phase7b][hw][shipping_user]')
     $filters = @(
